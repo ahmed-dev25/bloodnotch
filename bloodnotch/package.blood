@@ -1,0 +1,46 @@
+// Bloodnotch — a native macOS-style notch / Dynamic Island for Windows, in pure Blood.
+Package {
+    name: "bloodnotch"
+    version: "0.2.0"
+    entry: "bloodnotch.main"
+    caps: [.Clock, .Env, .Stdio, .Fs]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "GetSystemPowerStatus",
+            "GetSystemTimes",
+            "GlobalMemoryStatusEx",
+            "GetTickCount64",
+            "SendInput",
+            "GetForegroundWindow",
+            "GetWindowRect",
+            "GetWindowLongPtrW",
+            "SetWindowLongPtrW",
+            "MonitorFromWindow",
+            "GetMonitorInfoW",
+            "GetClassNameW",
+            "GetPropW",
+            "SetPropW",
+            "RemovePropW",
+            "CallWindowProcW",
+            "DefWindowProcW",
+            "DragAcceptFiles",
+            "DragQueryFileW",
+            "DragFinish",
+            "ShellExecuteW",
+            "FindWindowW",
+            "PlaySoundW",
+            "GetModuleFileNameW",
+            "RegOpenKeyExW",
+            "RegSetValueExW",
+            "RegQueryValueExW",
+            "RegDeleteValueW",
+            "RegCloseKey",
+            "bloodnotch_drop_proc"
+        ]
+        windows: Link { libs: ["kernel32", "user32", "shell32", "winmm", "advapi32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    } }
+}

@@ -1,0 +1,604 @@
+namespace bloodnotch
+
+// Win32 system probes and media-key injection for Bloodnotch, via `extern service` FFI.
+// Pure decoding/conversion helpers are separated so they can be unit-tested without the OS.
+
+@repr(C)
+@derive(Copy)
+pub struct SystemPowerStatus {
+    pub ac_line: u8 = 0u8
+    pub battery_flag: u8 = 0u8
+    pub battery_pct: u8 = 0u8
+    pub system_status_flag: u8 = 0u8
+    pub battery_life_time: u32 = 0u32
+    pub battery_full_life_time: u32 = 0u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct FileTime {
+    pub low: u32 = 0u32
+    pub high: u32 = 0u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct MemoryStatusEx {
+    pub length: u32 = 64u32
+    pub memory_load: u32 = 0u32
+    pub total_phys: u64 = 0u64
+    pub avail_phys: u64 = 0u64
+    pub total_page_file: u64 = 0u64
+    pub avail_page_file: u64 = 0u64
+    pub total_virtual: u64 = 0u64
+    pub avail_virtual: u64 = 0u64
+    pub avail_extended_virtual: u64 = 0u64
+}
+
+// INPUT with the KEYBDINPUT union arm, x64 layout (40 bytes: type + pad, 24-byte
+// KEYBDINPUT at offset 8, 8 bytes of union tail padding for MOUSEINPUT's larger size).
+@repr(C)
+@derive(Copy)
+pub struct Input {
+    pub kind: u32 = 0u32
+    pub pad0: u32 = 0u32
+    pub w_vk: u16 = 0u16
+    pub w_scan: u16 = 0u16
+    pub flags: u32 = 0u32
+    pub time: u32 = 0u32
+    pub pad1: u32 = 0u32
+    pub extra_info: u64 = 0u64
+    pub pad2: u64 = 0u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WinRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+// MONITORINFO, x64 (40 bytes: cbSize, rcMonitor, rcWork, dwFlags).
+@repr(C)
+@derive(Copy)
+pub struct MonitorInfo {
+    pub cb_size: u32 = 40u32
+    pub mon_left: i32 = 0i32
+    pub mon_top: i32 = 0i32
+    pub mon_right: i32 = 0i32
+    pub mon_bottom: i32 = 0i32
+    pub work_left: i32 = 0i32
+    pub work_top: i32 = 0i32
+    pub work_right: i32 = 0i32
+    pub work_bottom: i32 = 0i32
+    pub flags: u32 = 0u32
+}
+
+extern service WinSys {
+    fn get_system_power_status(mut status: SystemPowerStatus) -> i32 = "GetSystemPowerStatus"
+    fn get_system_times(mut idle: FileTime, mut kernel: FileTime, mut user: FileTime) -> i32 = "GetSystemTimes"
+    fn global_memory_status_ex(mut status: MemoryStatusEx) -> i32 = "GlobalMemoryStatusEx"
+    fn get_tick_count64() -> u64 = "GetTickCount64"
+    fn send_input(c_inputs: u32, @ptr inputs: [Input], cb_size: i32) -> u32 = "SendInput"
+    fn get_foreground_window() -> u64 = "GetForegroundWindow"
+    fn get_window_rect(hwnd: u64, mut rect: WinRect) -> i32 = "GetWindowRect"
+    fn get_window_long_ptr_w(hwnd: u64, index: i32) -> i64 = "GetWindowLongPtrW"
+    fn monitor_from_window(hwnd: u64, flags: u32) -> u64 = "MonitorFromWindow"
+    fn get_monitor_info_w(hmon: u64, mut info: MonitorInfo) -> i32 = "GetMonitorInfoW"
+    fn get_class_name_w(hwnd: u64, @ptr buf: [u16], cap: i32) -> i32 = "GetClassNameW"
+    // File drop target (subclassed window procedure) and shell open helpers.
+    fn set_window_long_ptr_w(hwnd: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW"
+    fn get_prop_w(hwnd: u64, @ptr name: [u16]) -> u64 = "GetPropW"
+    fn set_prop_w(hwnd: u64, @ptr name: [u16], data: u64) -> i32 = "SetPropW"
+    fn remove_prop_w(hwnd: u64, @ptr name: [u16]) -> u64 = "RemovePropW"
+    fn call_window_proc_w(prev: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "CallWindowProcW"
+    fn def_window_proc_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "DefWindowProcW"
+    fn drag_accept_files(hwnd: u64, accept: i32) = "DragAcceptFiles"
+    fn drag_query_file_w(hdrop: u64, index: u32, @ptr path: [u16], cap: u32) -> u32 = "DragQueryFileW"
+    fn drag_finish(hdrop: u64) = "DragFinish"
+    fn shell_execute_w(hwnd: u64, @ptr op: [u16], @ptr file: [u16], params: u64, dir: u64, show: i32) -> u64 = "ShellExecuteW"
+    fn find_window_w(@ptr cls: [u16], @ptr title: [u16]) -> u64 = "FindWindowW"
+    // Alert chime (winmm) and own executable path (kernel32).
+    fn play_sound_w(@ptr sound: [u16], hmod: u64, flags: u32) -> i32 = "PlaySoundW"
+    fn get_module_file_name_w(hmod: u64, @ptr buf: [u16], cap: u32) -> u32 = "GetModuleFileNameW"
+    // Per-user autostart via HKCU\Software\Microsoft\Windows\CurrentVersion\Run (advapi32).
+    fn reg_open_key_ex_w(hkey: u64, @ptr subkey: [u16], options: u32, sam: u32, mut result: u64) -> i32 = "RegOpenKeyExW"
+    fn reg_set_value_ex_w(hkey: u64, @ptr name: [u16], reserved: u32, kind: u32, @ptr data: [u16], size: u32) -> i32 = "RegSetValueExW"
+    fn reg_query_value_ex_w(hkey: u64, @ptr name: [u16], reserved: u64, mut kind: u32, @ptr data: [u8], mut size: u32) -> i32 = "RegQueryValueExW"
+    fn reg_delete_value_w(hkey: u64, @ptr name: [u16]) -> i32 = "RegDeleteValueW"
+    fn reg_close_key(hkey: u64) -> i32 = "RegCloseKey"
+    @c_symbol("bloodnotch_drop_proc")
+    fn drop_proc_sym() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+}
+
+// Virtual-key codes for the media transport keys.
+pub const VK_MEDIA_NEXT: u16 = 0xB0u16
+pub const VK_MEDIA_PREV: u16 = 0xB1u16
+pub const VK_MEDIA_PLAY_PAUSE: u16 = 0xB3u16
+pub const VK_VOLUME_MUTE: u16 = 0xADu16
+pub const VK_VOLUME_DOWN: u16 = 0xAEu16
+pub const VK_VOLUME_UP: u16 = 0xAFu16
+
+pub const INPUT_KEYBOARD: u32 = 1u32
+pub const KEYEVENTF_KEYUP: u32 = 2u32
+pub const SIZEOF_INPUT: i32 = 40i32
+
+// ---- Pure decoding helpers ----------------------------------------------------------------
+
+pub fn filetime_u64(ft: FileTime) -> u64 {
+    (ft.high.to_u64() << 32u64) | ft.low.to_u64()
+}
+
+@derive(Copy, Eq, Show)
+pub struct BatteryInfo {
+    pub has_battery: bool
+    pub charging: bool
+    pub on_ac: bool
+    pub pct: f32
+}
+
+// BATTERY_FLAG_CHARGING = 8, BATTERY_FLAG_NO_BATTERY = 128, BATTERY_PERCENTAGE_UNKNOWN = 255.
+pub fn decode_battery(st: SystemPowerStatus) -> BatteryInfo {
+    let no_battery = (st.battery_flag & 128u8) != 0u8
+    let charging = (st.battery_flag & 8u8) != 0u8
+    let on_ac = st.ac_line == 1u8
+    let pct = if st.battery_pct <= 100u8 { st.battery_pct.to_f32() / 100.0 } else { 1.0 }
+    BatteryInfo { has_battery: !no_battery, charging, on_ac, pct }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MemoryInfo {
+    pub frac: f32
+    pub used_gb: f32
+    pub total_gb: f32
+}
+
+pub fn decode_memory(ms: MemoryStatusEx) -> MemoryInfo {
+    let total = ms.total_phys
+    if total == 0u64 { return MemoryInfo { frac: 0.0, used_gb: 0.0, total_gb: 0.0 } }
+    let used = if total > ms.avail_phys { total - ms.avail_phys } else { 0u64 }
+    let frac = used.to_f32() / total.to_f32()
+    let gb = 1073741824.0
+    MemoryInfo { frac, used_gb: used.to_f32() / gb, total_gb: total.to_f32() / gb }
+}
+
+// Cumulative CPU counters from GetSystemTimes: kernel includes idle time, so
+// total = kernel + user and busy = total - idle.
+@derive(Copy, Eq, Show)
+pub struct CpuSample {
+    pub idle: u64
+    pub total: u64
+}
+
+pub fn cpu_percent(prev: CpuSample, cur: CpuSample) -> f32 {
+    if cur.total <= prev.total || cur.idle < prev.idle { return 0.0 }
+    let d_total = cur.total - prev.total
+    let d_idle_raw = cur.idle - prev.idle
+    let d_idle = if d_idle_raw > d_total { d_total } else { d_idle_raw }
+    let busy = d_total - d_idle
+    let pct = busy.to_f32() * 100.0 / d_total.to_f32()
+    if pct < 0.0 { 0.0 } else if pct > 100.0 { 100.0 } else { pct }
+}
+
+// A foreground window hides the notch when its rect covers the whole monitor and it is
+// not a merely maximized captioned window (auto-hide taskbar lets maximized windows cover
+// the monitor without being fullscreen). Borderless games and F11 browsers match.
+pub fn fullscreen_decision(win: WinRect, mon: MonitorInfo, style: i64) -> bool {
+    let covers = win.left <= mon.mon_left + 1i32 && win.top <= mon.mon_top + 1i32
+        && win.right >= mon.mon_right - 1i32 && win.bottom >= mon.mon_bottom - 1i32
+    if !covers { return false }
+    let st = style & 0xFFFFFFFFi64
+    let ws_caption: i64 = 0x00C00000i64
+    let ws_maximize: i64 = 0x01000000i64
+    if (st & ws_caption) != 0i64 && (st & ws_maximize) != 0i64 { return false }
+    true
+}
+
+pub fn utf16_eq_ascii(buf: [u16], n: i32, s: str) -> bool {
+    if n.to_u64() != s.len() { return false }
+    let i = 0u64
+    while i < s.len() {
+        if buf[i].to_u32() != s.byte(i).to_u32() { return false }
+        i += 1u64
+    }
+    true
+}
+
+// Desktop / shell surfaces are never treated as fullscreen apps: the desktop, the taskbar,
+// and full-screen Windows shell surfaces (Start, Search, lock screen, task view).
+pub fn is_desktop_class(buf: [u16], n: i32) -> bool {
+    utf16_eq_ascii(buf, n, "Progman") || utf16_eq_ascii(buf, n, "WorkerW")
+        || utf16_eq_ascii(buf, n, "Shell_TrayWnd") || utf16_eq_ascii(buf, n, "Shell_SecondaryTrayWnd")
+        || utf16_eq_ascii(buf, n, "Windows.UI.Core.CoreWindow") || utf16_eq_ascii(buf, n, "MultitaskingViewFrame")
+}
+
+// Media transport button -> virtual key. 0 = no key.
+pub fn media_vk(action: i32) -> u16 {
+    if action == 1i32 { VK_MEDIA_PREV }
+    else if action == 2i32 { VK_MEDIA_PLAY_PAUSE }
+    else if action == 3i32 { VK_MEDIA_NEXT }
+    else { 0u16 }
+}
+
+pub fn make_key_input(vk: u16, flags: u32) -> Input {
+    Input { kind: INPUT_KEYBOARD, w_vk: vk, w_scan: 0u16, flags, time: 0u32, extra_info: 0u64 }
+}
+
+// ---- Live sampling ------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct SysSnapshot {
+    pub has_battery: bool = true
+    pub charging: bool = false
+    pub on_ac: bool = false
+    pub battery: f32 = 0.0
+    pub cpu: f32 = 0.0
+    pub mem_frac: f32 = 0.0
+    pub mem_used_gb: f32 = 0.0
+    pub mem_total_gb: f32 = 0.0
+    pub uptime_s: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SysMonitor {
+    pub snap: SysSnapshot = SysSnapshot {}
+    pub prev_cpu: CpuSample = CpuSample { idle: 0u64, total: 0u64 }
+    pub cpu_valid: bool = false
+}
+
+pub fn SysMonitor.new() -> SysMonitor {
+    SysMonitor {}
+}
+
+// Samples battery, CPU delta, memory and uptime. Failures keep the previous value.
+pub fn SysMonitor.sample(mut m: SysMonitor) -> SysSnapshot needs { WinSys } {
+    let s = m.snap
+    // Battery / AC.
+    let pwr = SystemPowerStatus {}
+    if WinSys.get_system_power_status(mut pwr) != 0i32 {
+        let b = decode_battery(pwr)
+        s.has_battery = b.has_battery
+        s.charging = b.charging
+        s.on_ac = b.on_ac
+        s.battery = b.pct
+    }
+    // CPU delta.
+    let idle = FileTime {}
+    let kernel = FileTime {}
+    let user = FileTime {}
+    if WinSys.get_system_times(mut idle, mut kernel, mut user) != 0i32 {
+        let cur = CpuSample { idle: filetime_u64(idle), total: filetime_u64(kernel) + filetime_u64(user) }
+        if m.cpu_valid {
+            s.cpu = cpu_percent(m.prev_cpu, cur)
+        }
+        m.prev_cpu = cur
+        m.cpu_valid = true
+    }
+    // Physical memory.
+    let mem = MemoryStatusEx {}
+    if WinSys.global_memory_status_ex(mut mem) != 0i32 {
+        let mi = decode_memory(mem)
+        s.mem_frac = mi.frac
+        s.mem_used_gb = mi.used_gb
+        s.mem_total_gb = mi.total_gb
+    }
+    // Uptime.
+    let ticks = WinSys.get_tick_count64()
+    if ticks > 0u64 { s.uptime_s = ticks / 1000u64 }
+    m.snap = s
+    s
+}
+
+// Sends one press + release of virtual key `vk` through SendInput.
+pub fn send_vk(vk: u16) -> bool needs { WinSys } {
+    if vk == 0u16 { return false }
+    let arr: [Input; 2] = [make_key_input(vk, 0u32), make_key_input(vk, KEYEVENTF_KEYUP)]
+    let sent = WinSys.send_input(2u32, arr[0u64..2u64], SIZEOF_INPUT)
+    sent == 2u32
+}
+
+// Sends a media transport key: 1 = prev, 2 = play/pause, 3 = next.
+pub fn send_media(action: i32) -> bool needs { WinSys } {
+    send_vk(media_vk(action))
+}
+
+// True when a fullscreen app is in the foreground.
+pub fn query_fullscreen() -> bool needs { WinSys } {
+    let hwnd = WinSys.get_foreground_window()
+    if hwnd == 0u64 { return false }
+    let win = WinRect {}
+    if WinSys.get_window_rect(hwnd, mut win) == 0i32 { return false }
+    let hmon = WinSys.monitor_from_window(hwnd, 2u32)
+    if hmon == 0u64 { return false }
+    let mi = MonitorInfo {}
+    if WinSys.get_monitor_info_w(hmon, mut mi) == 0i32 { return false }
+    let style = WinSys.get_window_long_ptr_w(hwnd, -16i32)
+    if !fullscreen_decision(win, mi, style) { return false }
+    let buf: [u16; 64] = [0u16; 64]
+    let n = WinSys.get_class_name_w(hwnd, buf[0u64..64u64], 64i32)
+    if n > 0i32 && is_desktop_class(buf[0u64..64u64], n) { return false }
+    true
+}
+
+// ---- UTF-16 helpers and file-drop target --------------------------------------------------
+
+// NUL-padded fixed array of 32 UTF-16 code units (ASCII only), for window property names.
+pub fn utf16_z32(s: str) -> [u16; 32] {
+    let buf: [u16; 32] = [0u16; 32]
+    let i = 0u64
+    while i < s.len() && i < 31u64 {
+        buf[i] = s.byte(i).to_u16()
+        i += 1u64
+    }
+    buf
+}
+
+pub fn utf16_z64(s: str) -> [u16; 64] {
+    let buf: [u16; 64] = [0u16; 64]
+    let i = 0u64
+    while i < s.len() && i < 63u64 {
+        buf[i] = s.byte(i).to_u16()
+        i += 1u64
+    }
+    buf
+}
+
+pub fn utf16_z256(s: str) -> [u16; 256] {
+    let buf: [u16; 256] = [0u16; 256]
+    let i = 0u64
+    while i < s.len() && i < 255u64 {
+        buf[i] = s.byte(i).to_u16()
+        i += 1u64
+    }
+    buf
+}
+
+// UTF-8 string -> NUL-terminated UTF-16 code units (surrogate pairs for non-BMP).
+pub fn utf16_from_str(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i = 0u64
+    while i < s.len() {
+        let b0 = s.byte(i).to_u32()
+        let need = if b0 < 128u32 { 1u64 } else if (b0 & 224u32) == 192u32 { 2u64 }
+            else if (b0 & 240u32) == 224u32 { 3u64 } else if (b0 & 248u32) == 240u32 { 4u64 } else { 1u64 }
+        if need == 1u64 || i + need > s.len() {
+            out.push(if b0 < 128u32 { b0.to_u16() } else { 63u16 })
+            i += 1u64
+            continue
+        }
+        let cp = if need == 2u64 {
+            ((b0 & 31u32) << 6u32) | (s.byte(i + 1u64).to_u32() & 63u32)
+        } else if need == 3u64 {
+            ((b0 & 15u32) << 12u32) | ((s.byte(i + 1u64).to_u32() & 63u32) << 6u32) | (s.byte(i + 2u64).to_u32() & 63u32)
+        } else {
+            ((b0 & 7u32) << 18u32) | ((s.byte(i + 1u64).to_u32() & 63u32) << 12u32) | ((s.byte(i + 2u64).to_u32() & 63u32) << 6u32) | (s.byte(i + 3u64).to_u32() & 63u32)
+        }
+        if cp >= 65536u32 {
+            let v = cp - 65536u32
+            out.push((55296u32 + (v >> 10u32)).to_u16())
+            out.push((56320u32 + (v & 1023u32)).to_u16())
+        } else {
+            out.push(cp.to_u16())
+        }
+        i += need
+    }
+    out.push(0u16)
+    out
+}
+
+// UTF-16 code units -> UTF-8 string (decodes surrogate pairs; invalid units become '?').
+pub fn utf16_to_str(buf: [u16], n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < n && i < buf.len() {
+        let u = buf[i].to_u32()
+        let mut_cp = u
+        if u >= 55296u32 && u <= 56319u32 && i + 1u64 < n {
+            let v = buf[i + 1u64].to_u32()
+            if v >= 56320u32 && v <= 57343u32 {
+                mut_cp = 65536u32 + ((u - 55296u32) << 10u32) + (v - 56320u32)
+                i += 1u64
+            }
+        }
+        if mut_cp >= 128u32 && mut_cp < 2048u32 {
+            b.push_byte((192u32 + (mut_cp >> 6u32)).to_u8())
+            b.push_byte((128u32 + (mut_cp & 63u32)).to_u8())
+        } else if mut_cp >= 2048u32 && mut_cp < 65536u32 {
+            b.push_byte((224u32 + (mut_cp >> 12u32)).to_u8())
+            b.push_byte((128u32 + ((mut_cp >> 6u32) & 63u32)).to_u8())
+            b.push_byte((128u32 + (mut_cp & 63u32)).to_u8())
+        } else if mut_cp >= 65536u32 {
+            b.push_byte((240u32 + (mut_cp >> 18u32)).to_u8())
+            b.push_byte((128u32 + ((mut_cp >> 12u32) & 63u32)).to_u8())
+            b.push_byte((128u32 + ((mut_cp >> 6u32) & 63u32)).to_u8())
+            b.push_byte((128u32 + (mut_cp & 63u32)).to_u8())
+        } else if mut_cp == 0u32 {
+            break
+        } else {
+            b.push_byte(mut_cp.to_u8())
+        }
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+fn prop_old_name() -> [u16; 32] { utf16_z32("BloodnotchOldProc") }
+fn prop_drop_name() -> [u16; 32] { utf16_z32("BloodnotchDrop") }
+
+// Subclassed window procedure: stores WM_DROPFILES' HDROP in a window property (so the main
+// loop can extract the paths and call DragFinish) and forwards every other message to the
+// original host procedure saved in another property.
+@c_fn("bloodnotch_drop_proc")
+fn drop_proc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { WinSys } {
+    if msg == 0x0233u32 {
+        let dn = prop_drop_name()
+        let prev = WinSys.get_prop_w(hwnd, dn[0u64..32u64])
+        if prev != 0u64 { WinSys.drag_finish(prev) }
+        let _ = WinSys.set_prop_w(hwnd, dn[0u64..32u64], wp)
+        return 0i64
+    }
+    let on = prop_old_name()
+    let old = WinSys.get_prop_w(hwnd, on[0u64..32u64])
+    if old != 0u64 {
+        return WinSys.call_window_proc_w(old, hwnd, msg, wp, lp)
+    }
+    WinSys.def_window_proc_w(hwnd, msg, wp, lp)
+}
+
+pub fn find_window_by_title(title: str) -> u64 needs { WinSys } {
+    let cls = utf16_z32("BloodUiWindowClass")
+    let t = utf16_z256(title)
+    WinSys.find_window_w(cls[0u64..32u64], t[0u64..256u64])
+}
+
+// Subclasses `hwnd` once and enables WM_DROPFILES drops.
+pub fn install_drop_target(hwnd: u64) needs { WinSys } {
+    if hwnd == 0u64 { return }
+    let cb = std.ffi.CFn.raw(WinSys.drop_proc_sym())
+    let old = WinSys.set_window_long_ptr_w(hwnd, -4i32, cb)
+    if old != 0u64 {
+        let on = prop_old_name()
+        let _ = WinSys.set_prop_w(hwnd, on[0u64..32u64], old)
+    }
+    WinSys.drag_accept_files(hwnd, 1i32)
+}
+
+pub fn set_drop_enabled(hwnd: u64, on: bool) needs { WinSys } {
+    if hwnd != 0u64 {
+        WinSys.drag_accept_files(hwnd, if on { 1i32 } else { 0i32 })
+    }
+}
+
+// Returns and clears the paths from a pending WM_DROPFILES drop (at most 16 at a time).
+pub fn take_dropped_paths(hwnd: u64) -> Vec<str> needs { WinSys } {
+    let out: Vec<str> = []
+    if hwnd == 0u64 { return out }
+    let dn = prop_drop_name()
+    let hd = WinSys.get_prop_w(hwnd, dn[0u64..32u64])
+    if hd == 0u64 { return out }
+    let _ = WinSys.remove_prop_w(hwnd, dn[0u64..32u64])
+    let buf: [u16; 1024] = [0u16; 1024]
+    let count = WinSys.drag_query_file_w(hd, 0xFFFFFFFFu32, buf[0u64..1024u64], 1024u32)
+    let n = count.to_u64()
+    let i = 0u64
+    while i < n && i < 16u64 {
+        let len = WinSys.drag_query_file_w(hd, i.to_u32(), buf[0u64..1024u64], 1024u32)
+        if len > 0u32 {
+            let s = utf16_to_str(buf[0u64..1024u64], len.to_u64())
+            if !s.is_empty() { out.push(s) }
+        }
+        i += 1u64
+    }
+    WinSys.drag_finish(hd)
+    out
+}
+
+// Opens a file or folder with the default Windows handler.
+pub fn shell_open(hwnd: u64, path: str) -> bool needs { WinSys } {
+    if path.is_empty() { return false }
+    let op = utf16_from_str("open")
+    let f = utf16_from_str(path)
+    let r = WinSys.shell_execute_w(hwnd, op.view_of(), f.view_of(), 0u64, 0u64, 1i32)
+    r > 32u64
+}
+
+// ---- Alert chime ----------------------------------------------------------------------------
+
+pub const SND_ASYNC: u32 = 0x0001u32
+pub const SND_NODEFAULT: u32 = 0x0002u32
+pub const SND_ALIAS: u32 = 0x00010000u32
+pub const SND_FILENAME: u32 = 0x00020000u32
+
+// Directory part of a Windows path without the trailing separator; "" when there is none.
+pub fn parent_dir(path: str) -> str {
+    let cut = -1i64
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 92u8 || b == 47u8 { cut = i.to_i64() }
+        i += 1u64
+    }
+    if cut <= 0i64 { return "" }
+    path[0u64..cut.to_u64()].clone()
+}
+
+// Full path of the running executable.
+pub fn exe_path() -> str needs { WinSys } {
+    let buf: [u16; 1024] = [0u16; 1024]
+    let n = WinSys.get_module_file_name_w(0u64, buf[0u64..1024u64], 1024u32)
+    if n == 0u32 || n.to_u64() >= 1024u64 { return "" }
+    utf16_to_str(buf[0u64..1024u64], n.to_u64())
+}
+
+// Path of the bundled chime.wav that ships next to bloodnotch.exe.
+pub fn exe_chime_path() -> str needs { WinSys } {
+    let exe = exe_path()
+    if exe.is_empty() { return "" }
+    let dir = parent_dir(exe)
+    if dir.is_empty() { return "" }
+    std.text.join([dir, "\\chime.wav"], "")
+}
+
+// Plays chime.wav asynchronously (SND_FILENAME | SND_ASYNC | SND_NODEFAULT); falls back to the
+// Windows "SystemAsterisk" alias when the file is missing or cannot be played.
+pub fn play_alert() -> bool needs { WinSys } {
+    let p = exe_chime_path()
+    if !p.is_empty() {
+        let w = utf16_from_str(p)
+        if WinSys.play_sound_w(w.view_of(), 0u64, SND_FILENAME | SND_ASYNC | SND_NODEFAULT) != 0i32 { return true }
+    }
+    let a = utf16_from_str("SystemAsterisk")
+    WinSys.play_sound_w(a.view_of(), 0u64, SND_ALIAS | SND_ASYNC | SND_NODEFAULT) != 0i32
+}
+
+// ---- Autostart (HKCU Run) -------------------------------------------------------------------
+
+pub const HKEY_CURRENT_USER: u64 = 0xFFFFFFFF80000001u64
+pub const KEY_QUERY_VALUE: u32 = 0x0001u32
+pub const KEY_SET_VALUE: u32 = 0x0002u32
+pub const REG_SZ: u32 = 1u32
+pub const AUTOSTART_VALUE: str = "Bloodnotch"
+pub const AUTOSTART_RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+
+// True when the HKCU Run value "Bloodnotch" exists and points somewhere (i.e. autostart is on,
+// whether it was enabled by the installer or by the in-app switch).
+pub fn autostart_enabled() -> bool needs { WinSys } {
+    let sub = utf16_from_str(AUTOSTART_RUN_KEY)
+    let hkey = 0u64
+    if WinSys.reg_open_key_ex_w(HKEY_CURRENT_USER, sub.view_of(), 0u32, KEY_QUERY_VALUE, mut hkey) != 0i32 {
+        return false
+    }
+    let name = utf16_from_str(AUTOSTART_VALUE)
+    let kind = 0u32
+    let size = 1024u32
+    let buf: [u8; 1024] = [0u8; 1024]
+    let rr = WinSys.reg_query_value_ex_w(hkey, name.view_of(), 0u64, mut kind, buf[0u64..1024u64], mut size)
+    let _ = WinSys.reg_close_key(hkey)
+    rr == 0i32 && size > 2u32
+}
+
+// Writes (`on`) or removes the per-user Run entry pointing at this executable. Returns true when
+// the registry write succeeded (removing a missing value counts as success).
+pub fn set_autostart(on: bool) -> bool needs { WinSys } {
+    let exe = exe_path()
+    if exe.is_empty() { return false }
+    let sub = utf16_from_str(AUTOSTART_RUN_KEY)
+    let hkey = 0u64
+    if WinSys.reg_open_key_ex_w(HKEY_CURRENT_USER, sub.view_of(), 0u32, KEY_SET_VALUE, mut hkey) != 0i32 {
+        return false
+    }
+    let name = utf16_from_str(AUTOSTART_VALUE)
+    let ok = if on {
+        let quoted = std.text.join(["\"", exe.clone(), "\""], "")
+        let cmd = utf16_from_str(quoted)
+        let bytes = (cmd.len() << 1u64).to_u32()
+        WinSys.reg_set_value_ex_w(hkey, name.view_of(), 0u32, REG_SZ, cmd.view_of(), bytes) == 0i32
+    } else {
+        let rr = WinSys.reg_delete_value_w(hkey, name.view_of())
+        rr == 0i32 || rr == 2i32
+    }
+    let _ = WinSys.reg_close_key(hkey)
+    ok
+}

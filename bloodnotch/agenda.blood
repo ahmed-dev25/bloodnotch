@@ -1,0 +1,239 @@
+namespace bloodnotch
+
+// Local agenda / reminders for Bloodnotch, read from %LOCALAPPDATA%\Bloodnotch\agenda.txt
+// (or agenda.txt in BLOODNOTCH_DATA_DIR). One entry per line:
+//
+//   2026-12-29 14:30 Dentist appointment     timed entry (chimes once when the minute arrives)
+//   2026-12-29 Pay rent                      all-day entry (shown on the calendar, no chime)
+//   today 09:00 Standup                      relative to today when the file is read
+//   tomorrow 18:00 Gym
+//   # comment lines and blank lines are ignored
+//
+// Everything here is pure and unit-tested; the app reloads the file every few seconds.
+
+// Sentinel for "not a valid date / time".
+pub const AGENDA_BAD_DAY: i64 = -999999999i64;
+
+// How long a fired reminder stays in the collapsed notch.
+pub const REMINDER_SHOW_MS: u64 = 60000u64;
+
+pub struct AgendaItem {
+    pub day: i64
+    pub minutes: i32
+    pub text: str
+}
+
+fn is_agenda_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+// Trims ASCII spaces/tabs/CR from raw[start..end].
+fn trim_span(raw: str, start: u64, end: u64) -> (u64, u64) {
+    let a = start
+    let b = end
+    while a < b && is_agenda_space(raw.byte(a)) { a += 1u64 }
+    while b > a && is_agenda_space(raw.byte(b - 1u64)) { b -= 1u64 }
+    (a, b)
+}
+
+// End index of the first whitespace-delimited token starting at `start`.
+fn token_end(raw: str, start: u64, end: u64) -> u64 {
+    let e = start
+    while e < end && !is_agenda_space(raw.byte(e)) { e += 1u64 }
+    e
+}
+
+// Parses 1..4 ASCII digits in raw[a..b]; -1 on any non-digit or empty range.
+fn digits_i32(raw: str, a: u64, b: u64) -> i32 {
+    if b <= a || b - a > 4u64 { return -1i32 }
+    let v = 0i32
+    let i = a
+    while i < b {
+        let d = raw.byte(i).to_i32() - 48i32
+        if d < 0i32 || d > 9i32 { return -1i32 }
+        v = v * 10i32 + d
+        i += 1u64
+    }
+    v
+}
+
+// "HH:MM" or "H:MM" -> minutes since midnight (0..1439); -1 when the token is not a time.
+pub fn parse_time_token(tok: str) -> i32 {
+    if tok.len() < 3u64 || tok.len() > 5u64 { return -1i32 }
+    let colon = -1i64
+    let i = 0u64
+    while i < tok.len() {
+        let b = tok.byte(i)
+        if b == 58u8 {
+            if colon >= 0i64 { return -1i32 }
+            colon = i.to_i64()
+        } else if b < 48u8 || b > 57u8 {
+            return -1i32
+        }
+        i += 1u64
+    }
+    // Hours are 1-2 digits, minutes must be exactly 2 ("14:30", "9:05").
+    if colon <= 0i64 || colon > 2i64 || tok.len() != colon.to_u64() + 3u64 { return -1i32 }
+    let hh = digits_i32(tok, 0u64, colon.to_u64())
+    let mm = digits_i32(tok, colon.to_u64() + 1u64, tok.len())
+    if hh < 0i32 || mm < 0i32 { return -1i32 }
+    if hh > 23i32 || mm > 59i32 { return -1i32 }
+    hh * 60i32 + mm
+}
+
+// "YYYY-MM-DD" -> days since 1970-01-01, or AGENDA_BAD_DAY when malformed / out of range.
+pub fn parse_date_token(tok: str) -> i64 {
+    if tok.len() != 10u64 { return AGENDA_BAD_DAY }
+    if tok.byte(4u64) != 45u8 || tok.byte(7u64) != 45u8 { return AGENDA_BAD_DAY }
+    let y = digits_i32(tok, 0u64, 4u64)
+    let m = digits_i32(tok, 5u64, 7u64)
+    let d = digits_i32(tok, 8u64, 10u64)
+    if y < 2000i32 || y > 2100i32 || m < 1i32 || m > 12i32 || d < 1i32 { return AGENDA_BAD_DAY }
+    let yi = y.to_i64()
+    let mi = m.to_i64()
+    if d.to_i64() > days_in_month(yi, mi) { return AGENDA_BAD_DAY }
+    days_from_civil(yi, mi, d.to_i64())
+}
+
+// "14:30" for a timed entry, "All day" otherwise.
+pub fn fmt_agenda_time(minutes: i32) -> str {
+    if minutes < 0i32 { return "All day" }
+    let h = minutes / 60i32
+    let m = minutes % 60i32
+    std.text.join([pad2(h.to_i64()), ":", pad2(m.to_i64())], "")
+}
+
+// Absolute local wall-clock second at which a timed entry is due.
+pub fn agenda_due_secs(item: AgendaItem) -> i64 {
+    item.day * 86400i64 + item.minutes.to_i64() * 60i64
+}
+
+// Parses a single line into an agenda entry (None for blank/comment/invalid lines).
+pub fn parse_agenda_line(raw: str, start: u64, end: u64, today_days: i64) -> Option<AgendaItem> {
+    let (a, b) = trim_span(raw, start, end)
+    if a >= b { return .None }
+    if raw.byte(a) == 35u8 { return .None }
+    // Token 1: date / today / tomorrow.
+    let t1e = token_end(raw, a, b)
+    let t1 = raw[a..t1e].clone()
+    let day = if t1 == "today" { today_days } else if t1 == "tomorrow" { today_days + 1i64 } else { parse_date_token(t1.clone()) }
+    if day == AGENDA_BAD_DAY { return .None }
+    let (a2, b2) = trim_span(raw, t1e, b)
+    if a2 >= b2 { return .None }
+    // Token 2: optional "HH:MM" time.
+    let t2e = token_end(raw, a2, b2)
+    let t2 = raw[a2..t2e].clone()
+    let mins = parse_time_token(t2)
+    if mins >= 0i32 {
+        let (a3, b3) = trim_span(raw, t2e, b2)
+        if a3 >= b3 { return .None }
+        return .Some(AgendaItem { day, minutes: mins, text: raw[a3..b3].clone() })
+    }
+    .Some(AgendaItem { day, minutes: -1i32, text: raw[a2..b2].clone() })
+}
+
+// Parses the whole agenda document. `today_days` resolves "today" / "tomorrow" at load time.
+pub fn parse_agenda(raw: str, today_days: i64) -> Vec<AgendaItem> {
+    let out: Vec<AgendaItem> = []
+    let start = 0u64
+    let i = 0u64
+    while i <= raw.len() {
+        let at_end = i == raw.len()
+        let nl = !at_end && raw.byte(i) == 10u8
+        if at_end || nl {
+            match parse_agenda_line(raw, start, i, today_days) {
+                .Some(it) => out.push(it),
+                .None => {}
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+// Number of entries on a given absolute day.
+pub fn agenda_count_day(items: Vec<AgendaItem>, day: i64) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < items.len() {
+        if items[i].day == day { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+// Index of the earliest timed entry due in (prev_secs, now_secs], or -1. An entry missed while
+// the app was closed is not fired late (the window is only a couple of seconds wide).
+pub fn agenda_due(items: Vec<AgendaItem>, prev_secs: i64, now_secs: i64) -> i64 {
+    if now_secs <= prev_secs { return -1i64 }
+    let hit = -1i64
+    let hit_due = 9223372036854775807i64
+    let i = 0u64
+    while i < items.len() {
+        if items[i].minutes >= 0i32 {
+            let due = agenda_due_secs(items[i])
+            if due > prev_secs && due <= now_secs && due < hit_due {
+                hit_due = due
+                hit = i.to_i64()
+            }
+        }
+        i += 1u64
+    }
+    hit
+}
+
+// Index of the next timed entry strictly after now_secs, or -1 when nothing is left.
+pub fn agenda_next(items: Vec<AgendaItem>, now_secs: i64) -> i64 {
+    let best = -1i64
+    let best_due = 9223372036854775807i64
+    let i = 0u64
+    while i < items.len() {
+        if items[i].minutes >= 0i32 {
+            let due = agenda_due_secs(items[i])
+            if due > now_secs && due < best_due {
+                best_due = due
+                best = i.to_i64()
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+// Index of the first entry on `day`, or -1.
+pub fn agenda_first_on_day(items: Vec<AgendaItem>, day: i64) -> i64 {
+    let i = 0u64
+    while i < items.len() {
+        if items[i].day == day { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+// Compact one-line reminder label, e.g. "14:30 Dentist".
+pub fn reminder_label(minutes: i32, text: str, max_bytes: u64) -> str {
+    std.text.join([fmt_agenda_time(minutes), " ", truncate_name(text, max_bytes)], "")
+}
+
+// "2026-12-29" for an absolute day number.
+pub fn fmt_day_iso(day: i64) -> str {
+    let d = civil_from_days(day)
+    std.text.join([std.text.show(d.y), "-", pad2(d.m), "-", pad2(d.d)], "")
+}
+
+// Path of the user's agenda file (data folder + \agenda.txt).
+pub fn agenda_path() -> str needs { std.sys.Env } {
+    let d = settings_dir()
+    if d.is_empty() { return "" }
+    std.text.join([d, "\\agenda.txt"], "")
+}
+
+// Reads and parses the agenda file; a missing or unreadable file yields an empty list.
+pub fn load_agenda(today_days: i64) -> Vec<AgendaItem> needs { std.sys.Env, std.sys.Fs } {
+    let p = agenda_path()
+    if p.is_empty() { return [] }
+    let raw = try { std.sys.Fs.read_text(p)? } catch { e => "" }
+    if raw.is_empty() { return [] }
+    parse_agenda(raw, today_days)
+}

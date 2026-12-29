@@ -1,0 +1,635 @@
+namespace bloodnotch
+
+// Theme palettes, canvas icon painters, blood-drip renderer and the preview wallpaper.
+// Pure drawing code: no services, no window access.
+
+pub const PI_F32: f32 = 3.14159265
+pub const TAU_F32: f32 = 6.2831853
+
+// ---- Palette ------------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Palette {
+    pub ink: ui.Color
+    pub muted: ui.Color
+    pub dim: ui.Color
+    pub accent: ui.Color
+    pub accent_soft: ui.Color
+    pub accent_line: ui.Color
+    pub card: ui.Color
+    pub hairline: ui.Color
+    pub track: ui.Color
+    pub good: ui.Color
+    pub hover_soft: ui.Color
+    pub shelf_card: ui.Color
+    pub tile_from: ui.Color
+    pub tile_to: ui.Color
+    pub tile_border: ui.Color
+    pub panel_from: ui.Color
+    pub panel_to: ui.Color
+    pub rim: ui.Color
+    pub rim_hot: ui.Color
+    pub shadow: ui.Color
+    pub drip_body: ui.Color
+    pub drip_deep: ui.Color
+    pub drip_gloss: ui.Color
+}
+
+// theme: 0 = Blood (full lacquer oxblood), 1 = Classic black.
+pub fn palette(theme: u8) -> Palette {
+    if theme == 1u8 {
+        Palette {
+            ink: ui.Color.srgb(247u8, 238u8, 240u8, 1.0)
+            muted: ui.Color.srgb(183u8, 163u8, 169u8, 1.0)
+            dim: ui.Color.srgb(125u8, 106u8, 112u8, 1.0)
+            accent: ui.Color.srgb(255u8, 58u8, 76u8, 1.0)
+            accent_soft: ui.Color.srgb(255u8, 58u8, 76u8, 0.18)
+            accent_line: ui.Color.srgb(255u8, 58u8, 76u8, 0.30)
+            card: ui.Color.srgb(255u8, 236u8, 241u8, 0.022)
+            hairline: ui.Color.srgb(255u8, 246u8, 248u8, 0.040)
+            track: ui.Color.srgb(255u8, 240u8, 243u8, 0.045)
+            good: ui.Color.srgb(88u8, 214u8, 141u8, 1.0)
+            hover_soft: ui.Color.srgb(255u8, 255u8, 255u8, 0.09)
+            shelf_card: ui.Color.srgb(255u8, 236u8, 241u8, 0.022)
+            tile_from: ui.Color.srgb(31u8, 12u8, 18u8, 1.0)
+            tile_to: ui.Color.srgb(16u8, 6u8, 9u8, 1.0)
+            tile_border: ui.Color.srgb(255u8, 58u8, 76u8, 0.45)
+            panel_from: ui.Color.srgb(3u8, 3u8, 4u8, 1.0)
+            panel_to: ui.Color.srgb(1u8, 1u8, 2u8, 1.0)
+            rim: ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
+            rim_hot: ui.Color.srgb(255u8, 255u8, 255u8, 0.20)
+            shadow: ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+            drip_body: ui.Color.srgb(232u8, 30u8, 52u8, 1.0)
+            drip_deep: ui.Color.srgb(128u8, 10u8, 24u8, 1.0)
+            drip_gloss: ui.Color.srgb(255u8, 208u8, 214u8, 0.82)
+        }
+    } else {
+        Palette {
+            ink: ui.Color.srgb(251u8, 236u8, 238u8, 1.0)
+            muted: ui.Color.srgb(203u8, 164u8, 170u8, 1.0)
+            dim: ui.Color.srgb(140u8, 94u8, 103u8, 1.0)
+            accent: ui.Color.srgb(255u8, 43u8, 61u8, 1.0)
+            accent_soft: ui.Color.srgb(255u8, 43u8, 61u8, 0.20)
+            accent_line: ui.Color.srgb(255u8, 84u8, 100u8, 0.42)
+            card: ui.Color.srgb(255u8, 206u8, 214u8, 0.022)
+            hairline: ui.Color.srgb(255u8, 178u8, 188u8, 0.050)
+            track: ui.Color.srgb(255u8, 196u8, 204u8, 0.050)
+            good: ui.Color.srgb(255u8, 158u8, 132u8, 1.0)
+            hover_soft: ui.Color.srgb(255u8, 216u8, 222u8, 0.085)
+            shelf_card: ui.Color.srgb(255u8, 192u8, 201u8, 0.030)
+            tile_from: ui.Color.srgb(118u8, 14u8, 28u8, 1.0)
+            tile_to: ui.Color.srgb(26u8, 4u8, 8u8, 1.0)
+            tile_border: ui.Color.srgb(255u8, 74u8, 92u8, 0.62)
+            panel_from: ui.Color.srgb(46u8, 7u8, 14u8, 1.0)
+            panel_to: ui.Color.srgb(8u8, 1u8, 3u8, 1.0)
+            rim: ui.Color.srgb(255u8, 74u8, 92u8, 0.34)
+            rim_hot: ui.Color.srgb(255u8, 126u8, 138u8, 0.74)
+            shadow: ui.Color.srgb(84u8, 6u8, 16u8, 1.0)
+            drip_body: ui.Color.srgb(228u8, 26u8, 48u8, 1.0)
+            drip_deep: ui.Color.srgb(122u8, 8u8, 22u8, 1.0)
+            drip_gloss: ui.Color.srgb(255u8, 206u8, 213u8, 0.82)
+        }
+    }
+}
+
+pub fn with_alpha(c: ui.Color, a: f32) -> ui.Color {
+    ui.Color { a, ..c }
+}
+
+pub fn scale_alpha(c: ui.Color, k: f32) -> ui.Color {
+    ui.Color { a: c.a * k, ..c }
+}
+
+// ---- Canvas primitives --------------------------------------------------------------------
+
+pub fn fill_circle(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, ink: ui.Color, segs: u32) {
+    if !(r > 0.0) || segs < 3u32 { return }
+    let prev = ui.canvas.Pt.new(cx + r, cy)
+    let i = 1u32
+    while i <= segs {
+        let a = TAU_F32 * i.to_f32() / segs.to_f32()
+        let cur = ui.canvas.Pt.new(cx + r * std.f32.cos(a), cy + r * std.f32.sin(a))
+        c.tri_solid(ui.canvas.Pt.new(cx, cy), prev, cur, ink, 0u32)
+        prev = cur
+        i += 1u32
+    }
+}
+
+pub fn fill_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x + w, y + h)
+    let p3 = ui.canvas.Pt.new(x, y + h)
+    c.tri_solid(p0, p1, p2, ink, 0u32)
+    c.tri_solid(p0, p2, p3, ink, 0u32)
+}
+
+pub fn stroke_line(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, ink: ui.Color, round: bool) {
+    let st = ui.canvas.StrokeStyle { width, ink, caps: if round { ui.CAP_ROUND } else { 0u32 } }
+    c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), st)
+}
+
+pub fn stroke_arc(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, width: f32, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    c.arc(ui.canvas.Pt.new(cx, cy), r, a0, a1, st)
+}
+
+// ---- Brand blood drop (base artwork fits a 22x22 box) -------------------------------------
+
+pub fn paint_drop(mut c: ui.canvas.Ctx, x0: f32, y0: f32, size: f32, ink: ui.Color, gloss: ui.Color) {
+    let s = size / 22.0
+    let tip = ui.canvas.Pt.new(x0 + 11.0 * s, y0 + 1.2 * s)
+    let l = ui.canvas.Pt.new(x0 + 5.4 * s, y0 + 11.2 * s)
+    let r = ui.canvas.Pt.new(x0 + 16.6 * s, y0 + 11.2 * s)
+    c.tri_solid(tip, l, r, ink, 0u32)
+    let cx = x0 + 11.0 * s
+    let cy = y0 + 13.0 * s
+    let rad = 6.3 * s
+    let segs = 18u32
+    let prev = ui.canvas.Pt.new(cx + rad, cy)
+    let i = 1u32
+    while i <= segs {
+        let a = TAU_F32 * i.to_f32() / segs.to_f32()
+        let cur = ui.canvas.Pt.new(cx + rad * std.f32.cos(a), cy + rad * std.f32.sin(a))
+        c.tri_solid(ui.canvas.Pt.new(cx, cy), prev, cur, ink, 0u32)
+        prev = cur
+        i += 1u32
+    }
+    let hx = x0 + 8.7 * s
+    let hy = y0 + 11.2 * s
+    let hr = 1.75 * s
+    let prev2 = ui.canvas.Pt.new(hx + hr, hy)
+    let j = 1u32
+    while j <= 12u32 {
+        let a2 = TAU_F32 * j.to_f32() / 12.0
+        let cur2 = ui.canvas.Pt.new(hx + hr * std.f32.cos(a2), hy + hr * std.f32.sin(a2) * 1.5)
+        c.tri_solid(ui.canvas.Pt.new(hx, hy), prev2, cur2, gloss, 0u32)
+        prev2 = cur2
+        j += 1u32
+    }
+}
+
+// Five-bar equalizer centered in the region (x, y, w, h).
+pub fn paint_equalizer(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, playing: bool, t: f32, on_ink: ui.Color, off_ink: ui.Color) {
+    let bar_w = 3.2
+    let gap = 4.2
+    let total = 5.0 * bar_w + 4.0 * gap
+    let x_start = x + (w - total) * 0.5 + bar_w * 0.5
+    let cy = y + h * 0.5
+    let i = 0u32
+    while i < 5u32 {
+        let fi = i.to_f32()
+        let lv = if playing {
+            0.22 + 0.78 * absf(std.f32.sin(t * (3.4 + fi * 0.85) + fi * 1.7))
+        } else {
+            0.16
+        }
+        let bh = 3.5 + 11.5 * lv
+        let bx = x_start + fi * (bar_w + gap)
+        let ink = if playing { on_ink } else { off_ink }
+        stroke_line(mut c, bx, cy - bh * 0.5, bx, cy + bh * 0.5, bar_w, ink, true)
+        i += 1u32
+    }
+}
+
+// Small 3-bar equalizer for the compact collapsed notch (24x16 box).
+pub fn paint_mini_eq(mut c: ui.canvas.Ctx, playing: bool, t: f32, ink: ui.Color) {
+    let xs: [f32; 4] = [5.0, 12.0, 19.0, 26.0]
+    let i = 0u32
+    while i < 4u32 {
+        let fi = i.to_f32()
+        let lv = if playing { 0.3 + 0.7 * absf(std.f32.sin(t * (4.1 + fi * 1.3) + fi * 1.5)) } else { 0.12 }
+        let bh = 3.0 + 9.0 * lv
+        stroke_line(mut c, xs[i], 15.0 - bh, xs[i], 15.0, 2.6, ink, true)
+        i += 1u32
+    }
+}
+
+// Compact battery live activity glyph (24x16 box): rounded cell, proportional fill, a lightning
+// bolt while charging, and a pulsing arterial outline/fill when the battery is low.
+pub fn paint_compact_battery(mut c: ui.canvas.Ctx, w: f32, h: f32, pct: f32, charging: bool, t_s: f32, pal: Palette) {
+    let cy = h * 0.5
+    let x0 = 1.2
+    let x1 = 20.6
+    let y0 = cy - 5.2
+    let y1 = cy + 5.2
+    let pulse = 0.55 + 0.45 * absf(std.f32.sin(t_s * 3.6))
+    let ink = if charging { pal.ink } else { with_alpha(pal.accent, pulse) }
+    // Cell outline + terminal cap.
+    stroke_line(mut c, x0 + 1.2, y0, x1 - 1.2, y0, 1.3, ink, true)
+    stroke_line(mut c, x0 + 1.2, y1, x1 - 1.2, y1, 1.3, ink, true)
+    stroke_line(mut c, x0 + 0.6, y0 + 1.2, x0 + 0.6, y1 - 1.2, 1.3, ink, true)
+    stroke_line(mut c, x1 - 0.6, y0 + 1.2, x1 - 0.6, y1 - 1.2, 1.3, ink, true)
+    stroke_line(mut c, x1 + 0.4, cy - 1.7, x1 + 0.4, cy + 1.7, 1.5, ink, true)
+    // Proportional inner fill.
+    let lv = clampf(pct, 0.0, 1.0)
+    let inner_w = 16.4
+    if lv > 0.03 {
+        let fw = inner_w * lv
+        let fill_ink = if charging { pal.good } else { with_alpha(pal.accent, pulse) }
+        stroke_line(mut c, x0 + 2.6, cy, x0 + 2.6 + fw, cy, 6.6, fill_ink, true)
+    }
+    // Lightning bolt over the fill while charging.
+    if charging {
+        stroke_line(mut c, 11.6, y0 + 0.4, 7.4, cy + 0.1, 1.7, pal.ink, true)
+        stroke_line(mut c, 7.4, cy + 0.1, 11.0, cy + 0.1, 1.7, pal.ink, true)
+        stroke_line(mut c, 11.0, cy + 0.1, 8.8, y1 - 0.4, 1.7, pal.ink, true)
+    }
+}
+
+// 16x16 notification bell (agenda reminder compact activity).
+pub fn paint_bell_icon(mut c: ui.canvas.Ctx, ink: ui.Color) {
+    stroke_arc(mut c, 8.0, 7.4, 4.6, PI_F32, TAU_F32, 1.6, ink)
+    stroke_line(mut c, 3.4, 7.4, 3.4, 10.8, 1.6, ink, true)
+    stroke_line(mut c, 12.6, 7.4, 12.6, 10.8, 1.6, ink, true)
+    stroke_line(mut c, 2.0, 11.2, 14.0, 11.2, 1.7, ink, true)
+    stroke_line(mut c, 8.0, 2.0, 8.0, 3.0, 1.6, ink, true)
+    fill_circle(mut c, 8.0, 13.5, 1.4, ink, 8u32)
+}
+
+// ---- Media transport icons (box is the button square) -------------------------------------
+
+// kind: 1 prev, 2 play, 3 pause, 4 next.
+pub fn paint_media_icon(mut c: ui.canvas.Ctx, kind: u8, w: f32, h: f32, ink: ui.Color) {
+    let cx = w * 0.5
+    let cy = h * 0.5
+    if kind == 2u8 {
+        c.tri_solid(
+            ui.canvas.Pt.new(cx - 4.6, cy - 6.8),
+            ui.canvas.Pt.new(cx - 4.6, cy + 6.8),
+            ui.canvas.Pt.new(cx + 7.0, cy),
+            ink, 0u32)
+    } else if kind == 3u8 {
+        stroke_line(mut c, cx - 3.4, cy - 6.0, cx - 3.4, cy + 6.0, 3.4, ink, true)
+        stroke_line(mut c, cx + 3.4, cy - 6.0, cx + 3.4, cy + 6.0, 3.4, ink, true)
+    } else if kind == 1u8 {
+        stroke_line(mut c, cx - 6.6, cy - 5.2, cx - 6.6, cy + 5.2, 2.8, ink, true)
+        c.tri_solid(
+            ui.canvas.Pt.new(cx + 5.2, cy - 6.4),
+            ui.canvas.Pt.new(cx + 5.2, cy + 6.4),
+            ui.canvas.Pt.new(cx - 4.6, cy),
+            ink, 0u32)
+    } else if kind == 4u8 {
+        stroke_line(mut c, cx + 6.6, cy - 5.2, cx + 6.6, cy + 5.2, 2.8, ink, true)
+        c.tri_solid(
+            ui.canvas.Pt.new(cx - 5.2, cy - 6.4),
+            ui.canvas.Pt.new(cx - 5.2, cy + 6.4),
+            ui.canvas.Pt.new(cx + 4.6, cy),
+            ink, 0u32)
+    }
+}
+
+// ---- Tab icons (16x16) --------------------------------------------------------------------
+
+// page: 0 media, 1 clock, 2 system, 3 timer, 4 calendar.
+pub fn paint_tab_icon(mut c: ui.canvas.Ctx, page: u64, ink: ui.Color) {
+    let k = page % 5u64
+    if k == 0u64 {
+        fill_circle(mut c, 5.0, 11.2, 2.4, ink, 10u32)
+        stroke_line(mut c, 7.0, 11.0, 7.0, 3.4, 1.6, ink, true)
+        stroke_line(mut c, 7.0, 3.6, 11.4, 5.4, 1.6, ink, true)
+        stroke_line(mut c, 11.4, 5.4, 11.4, 7.6, 1.6, ink, true)
+    } else if k == 1u64 {
+        stroke_arc(mut c, 8.0, 8.0, 5.4, 0.0, TAU_F32, 1.6, ink)
+        stroke_line(mut c, 8.0, 8.0, 8.0, 4.6, 1.5, ink, true)
+        stroke_line(mut c, 8.0, 8.0, 10.8, 9.2, 1.5, ink, true)
+    } else if k == 2u64 {
+        stroke_line(mut c, 1.6, 8.4, 4.4, 8.4, 1.5, ink, true)
+        stroke_line(mut c, 4.4, 8.4, 5.8, 4.2, 1.5, ink, true)
+        stroke_line(mut c, 5.8, 4.2, 7.8, 11.6, 1.5, ink, true)
+        stroke_line(mut c, 7.8, 11.6, 9.4, 6.8, 1.5, ink, true)
+        stroke_line(mut c, 9.4, 6.8, 10.6, 8.4, 1.5, ink, true)
+        stroke_line(mut c, 10.6, 8.4, 12.6, 8.4, 1.5, ink, true)
+    } else if k == 3u64 {
+        // Stopwatch: ring, crown, side button, hand.
+        stroke_arc(mut c, 8.0, 9.0, 4.9, 0.0, TAU_F32, 1.6, ink)
+        stroke_line(mut c, 8.0, 2.2, 8.0, 3.6, 1.5, ink, true)
+        stroke_line(mut c, 11.6, 4.2, 12.6, 3.2, 1.4, ink, true)
+        stroke_line(mut c, 8.0, 9.0, 8.0, 6.0, 1.5, ink, true)
+    } else {
+        let l = 2.8
+        let r = 13.2
+        let t = 3.8
+        let b = 12.6
+        stroke_line(mut c, l, t, r, t, 1.4, ink, true)
+        stroke_line(mut c, l, b, r, b, 1.4, ink, true)
+        stroke_line(mut c, l, t, l, b, 1.4, ink, true)
+        stroke_line(mut c, r, t, r, b, 1.4, ink, true)
+        stroke_line(mut c, 5.6, 2.2, 5.6, 5.0, 1.4, ink, true)
+        stroke_line(mut c, 10.4, 2.2, 10.4, 5.0, 1.4, ink, true)
+        stroke_line(mut c, 5.4, 9.2, 10.6, 9.2, 1.4, ink, true)
+    }
+}
+
+// Tray icon (24x24): inbox tray with a down arrow.
+pub fn paint_tray_icon(mut c: ui.canvas.Ctx, ink: ui.Color) {
+    stroke_line(mut c, 5.0, 7.0, 5.0, 17.5, 1.6, ink, true)
+    stroke_line(mut c, 19.0, 7.0, 19.0, 17.5, 1.6, ink, true)
+    stroke_line(mut c, 5.0, 17.5, 19.0, 17.5, 1.6, ink, true)
+    stroke_line(mut c, 5.0, 13.4, 9.2, 13.4, 1.6, ink, true)
+    stroke_line(mut c, 14.8, 13.4, 19.0, 13.4, 1.6, ink, true)
+    stroke_line(mut c, 9.2, 13.4, 12.0, 15.6, 1.6, ink, true)
+    stroke_line(mut c, 14.8, 13.4, 12.0, 15.6, 1.6, ink, true)
+    stroke_line(mut c, 12.0, 4.0, 12.0, 10.8, 1.7, ink, true)
+    stroke_line(mut c, 9.4, 8.2, 12.0, 10.8, 1.7, ink, true)
+    stroke_line(mut c, 14.6, 8.2, 12.0, 10.8, 1.7, ink, true)
+}
+
+// Small file/document icon (16x16).
+pub fn paint_file_icon(mut c: ui.canvas.Ctx, ink: ui.Color) {
+    stroke_line(mut c, 4.0, 2.0, 10.0, 2.0, 1.3, ink, true)
+    stroke_line(mut c, 10.0, 2.0, 13.0, 5.0, 1.3, ink, true)
+    stroke_line(mut c, 13.0, 5.0, 13.0, 14.0, 1.3, ink, true)
+    stroke_line(mut c, 13.0, 14.0, 4.0, 14.0, 1.3, ink, true)
+    stroke_line(mut c, 4.0, 14.0, 4.0, 2.0, 1.3, ink, true)
+    stroke_line(mut c, 10.0, 2.0, 10.0, 5.0, 1.2, ink, true)
+    stroke_line(mut c, 10.0, 5.0, 13.0, 5.0, 1.2, ink, true)
+    stroke_line(mut c, 6.2, 8.2, 10.8, 8.2, 1.2, ink, true)
+    stroke_line(mut c, 6.2, 10.8, 10.8, 10.8, 1.2, ink, true)
+}
+
+// Circular reset arrow (drawn in a 34x34 box).
+pub fn paint_reset_icon(mut c: ui.canvas.Ctx, w: f32, h: f32, ink: ui.Color) {
+    let cx = w * 0.5
+    let cy = h * 0.5
+    let r = 7.2
+    let a0 = -PI_F32 * 0.25
+    let a1 = PI_F32 * 1.15
+    stroke_arc(mut c, cx, cy, r, a0, a1, 1.9, ink)
+    let ax = cx + r * std.f32.cos(a0)
+    let ay = cy + r * std.f32.sin(a0)
+    stroke_line(mut c, ax - 4.4, ay + 0.4, ax, ay, 1.9, ink, true)
+    stroke_line(mut c, ax, ay, ax + 0.6, ay + 4.4, 1.9, ink, true)
+}
+
+// Diagonal remove cross (16x16).
+pub fn paint_x_icon(mut c: ui.canvas.Ctx, ink: ui.Color) {
+    stroke_line(mut c, 4.2, 4.2, 11.8, 11.8, 1.6, ink, true)
+    stroke_line(mut c, 11.8, 4.2, 4.2, 11.8, 1.6, ink, true)
+}
+
+// ---- System stat icons (14x14) ------------------------------------------------------------
+
+// kind: 0 battery, 1 cpu, 2 memory, 3 uptime. `level` fills the battery for battery.
+pub fn paint_stat_icon(mut c: ui.canvas.Ctx, kind: u64, ink: ui.Color, level: f32) {
+    let k = kind % 4u64
+    if k == 0u64 {
+        stroke_line(mut c, 2.2, 4.3, 11.6, 4.3, 1.2, ink, false)
+        stroke_line(mut c, 2.2, 9.7, 11.6, 9.7, 1.2, ink, false)
+        stroke_line(mut c, 2.2, 4.3, 2.2, 9.7, 1.2, ink, false)
+        stroke_line(mut c, 11.6, 4.3, 11.6, 9.7, 1.2, ink, false)
+        stroke_line(mut c, 12.5, 6.1, 12.5, 7.9, 1.1, ink, false)
+        let lv = clampf(level, 0.0, 1.0)
+        if lv > 0.04 {
+            stroke_line(mut c, 3.7, 7.0, 3.7 + 7.0 * lv, 7.0, 2.8, ink, false)
+        }
+    } else if k == 1u64 {
+        stroke_line(mut c, 3.4, 3.4, 10.6, 3.4, 1.2, ink, false)
+        stroke_line(mut c, 3.4, 10.6, 10.6, 10.6, 1.2, ink, false)
+        stroke_line(mut c, 3.4, 3.4, 3.4, 10.6, 1.2, ink, false)
+        stroke_line(mut c, 10.6, 3.4, 10.6, 10.6, 1.2, ink, false)
+        stroke_line(mut c, 5.2, 1.8, 5.2, 3.4, 1.1, ink, false)
+        stroke_line(mut c, 8.8, 1.8, 8.8, 3.4, 1.1, ink, false)
+        stroke_line(mut c, 5.2, 10.6, 5.2, 12.2, 1.1, ink, false)
+        stroke_line(mut c, 8.8, 10.6, 8.8, 12.2, 1.1, ink, false)
+        stroke_line(mut c, 1.8, 5.2, 3.4, 5.2, 1.1, ink, false)
+        stroke_line(mut c, 1.8, 8.8, 3.4, 8.8, 1.1, ink, false)
+        stroke_line(mut c, 10.6, 5.2, 12.2, 5.2, 1.1, ink, false)
+        stroke_line(mut c, 10.6, 8.8, 12.2, 8.8, 1.1, ink, false)
+        fill_rect(mut c, 5.5, 5.5, 3.0, 3.0, ink)
+    } else if k == 2u64 {
+        stroke_line(mut c, 1.8, 3.8, 12.2, 3.8, 1.2, ink, false)
+        stroke_line(mut c, 1.8, 9.4, 12.2, 9.4, 1.2, ink, false)
+        stroke_line(mut c, 1.8, 3.8, 1.8, 9.4, 1.2, ink, false)
+        stroke_line(mut c, 12.2, 3.8, 12.2, 9.4, 1.2, ink, false)
+        stroke_line(mut c, 4.0, 9.4, 4.0, 11.6, 1.2, ink, false)
+        stroke_line(mut c, 6.0, 9.4, 6.0, 11.6, 1.2, ink, false)
+        stroke_line(mut c, 8.0, 9.4, 8.0, 11.6, 1.2, ink, false)
+        stroke_line(mut c, 10.0, 9.4, 10.0, 11.6, 1.2, ink, false)
+        stroke_line(mut c, 4.2, 5.6, 9.8, 5.6, 1.2, ink, true)
+    } else {
+        stroke_arc(mut c, 7.0, 7.0, 5.2, 0.0, TAU_F32, 1.3, ink)
+        stroke_line(mut c, 7.0, 7.0, 7.0, 4.2, 1.4, ink, true)
+        stroke_line(mut c, 7.0, 7.0, 9.3, 8.1, 1.4, ink, true)
+    }
+}
+
+// 24x24 chevron.
+pub fn paint_chevron(mut c: ui.canvas.Ctx, left: bool, ink: ui.Color) {
+    if left {
+        stroke_line(mut c, 14.0, 7.6, 9.6, 12.0, 1.8, ink, true)
+        stroke_line(mut c, 9.6, 12.0, 14.0, 16.4, 1.8, ink, true)
+    } else {
+        stroke_line(mut c, 10.0, 7.6, 14.4, 12.0, 1.8, ink, true)
+        stroke_line(mut c, 14.4, 12.0, 10.0, 16.4, 1.8, ink, true)
+    }
+}
+
+// Pin indicator dot (10x10 box): filled accent when pinned, hollow ring otherwise.
+pub fn paint_pin(mut c: ui.canvas.Ctx, pinned: bool, pal: Palette) {
+    if pinned {
+        fill_circle(mut c, 5.0, 5.0, 3.4, pal.accent, 14u32)
+        fill_circle(mut c, 4.1, 4.1, 1.0, with_alpha(pal.ink, 0.6), 8u32)
+    } else {
+        stroke_arc(mut c, 5.0, 5.0, 3.1, 0.0, TAU_F32, 1.2, with_alpha(pal.muted, 0.55))
+    }
+}
+
+// Rounded progress track (canvas width x height, bar thickness = min(h, 5)).
+pub fn paint_progress(mut c: ui.canvas.Ctx, w: f32, h: f32, frac: f32, track: ui.Color, fill: ui.Color) {
+    let bh = if h < 5.0 { h } else { 5.0 }
+    let cy = h * 0.5
+    let x0 = bh * 0.5
+    let x1 = w - bh * 0.5
+    stroke_line(mut c, x0, cy, x1, cy, bh, track, true)
+    let f = clampf(frac, 0.0, 1.0)
+    if f > 0.004 {
+        let fx = x0 + (x1 - x0) * f
+        stroke_line(mut c, x0, cy, fx, cy, bh, fill, true)
+    }
+}
+
+// Circular progress ring, used both by the Timer page (96x96) and the compact notch (16x16).
+pub fn paint_ring(mut c: ui.canvas.Ctx, size: f32, frac: f32, track: ui.Color, fill: ui.Color, thickness: f32) {
+    let cx = size * 0.5
+    let cy = size * 0.5
+    let r = size * 0.5 - thickness * 0.5 - 1.0
+    stroke_arc(mut c, cx, cy, r, 0.0, TAU_F32, thickness, track)
+    let f = clampf(frac, 0.0, 1.0)
+    if f > 0.004 {
+        let a1 = -PI_F32 * 0.5 + TAU_F32 * f
+        stroke_arc(mut c, cx, cy, r, -PI_F32 * 0.5, a1, thickness, fill)
+    }
+}
+
+// ---- Analog clock face (112x112) ----------------------------------------------------------
+
+pub fn paint_analog_clock(mut c: ui.canvas.Ctx, size: f32, lt: LocalTime, pal: Palette) {
+    let cx = size * 0.5
+    let cy = size * 0.5
+    let s = size / 112.0
+    fill_circle(mut c, cx, cy, 49.0 * s, with_alpha(pal.ink, 0.035), 40u32)
+    stroke_arc(mut c, cx, cy, 51.0 * s, 0.0, TAU_F32, 1.3 * s, with_alpha(pal.ink, 0.11))
+    let i = 0i64
+    while i < 12i64 {
+        let ang = TAU_F32 * i.to_f32() / 12.0 - PI_F32 * 0.5
+        let major = i % 3i64 == 0i64
+        let r0 = if major { 40.0 } else { 43.5 } * s
+        let r1 = 45.5 * s
+        let w = if major { 2.2 } else { 1.3 } * s
+        let ink = if major { with_alpha(pal.ink, 0.88) } else { with_alpha(pal.ink, 0.34) }
+        stroke_line(mut c, cx + r0 * std.f32.cos(ang), cy + r0 * std.f32.sin(ang), cx + r1 * std.f32.cos(ang), cy + r1 * std.f32.sin(ang), w, ink, true)
+        i += 1i64
+    }
+    let hour_f = (lt.h % 12i64).to_f32() + lt.mi.to_f32() / 60.0
+    let ang_h = TAU_F32 * hour_f / 12.0 - PI_F32 * 0.5
+    let ang_m = TAU_F32 * lt.mi.to_f32() / 60.0 - PI_F32 * 0.5
+    let ang_s = TAU_F32 * lt.s.to_f32() / 60.0 - PI_F32 * 0.5
+    stroke_line(mut c, cx, cy, cx + 22.0 * s * std.f32.cos(ang_h), cy + 22.0 * s * std.f32.sin(ang_h), 3.4 * s, pal.ink, true)
+    stroke_line(mut c, cx, cy, cx + 32.0 * s * std.f32.cos(ang_m), cy + 32.0 * s * std.f32.sin(ang_m), 2.4 * s, pal.ink, true)
+    stroke_line(mut c, cx - 8.0 * s * std.f32.cos(ang_s), cy - 8.0 * s * std.f32.sin(ang_s), cx + 36.0 * s * std.f32.cos(ang_s), cy + 36.0 * s * std.f32.sin(ang_s), 1.4 * s, pal.accent, true)
+    fill_circle(mut c, cx, cy, 3.0 * s, pal.accent, 12u32)
+    fill_circle(mut c, cx, cy, 1.1 * s, with_alpha(pal.ink, 0.9), 8u32)
+}
+
+// ---- Blood drips --------------------------------------------------------------------------
+
+// Draws one burst of blood drops falling from the panel lip. Coordinates are window-local:
+// the canvas covers the whole overlay window (fw x fh).
+pub fn paint_drips(mut c: ui.canvas.Ctx, geom: PanelGeom, kind: u8, age_s: f32, pal: Palette) {
+    if kind == 0u8 || !(age_s > 0.0) { return }
+    let lip = geom.panel_h - 3.0
+    let fall = drip_fall(kind)
+    let n = drip_count(kind)
+    let inner_x = geom.panel_x + 14.0
+    let inner_w = geom.panel_w - 28.0
+    if !(inner_w > 10.0) { return }
+    let i = 0u64
+    while i < n {
+        let spec = drip_spec(kind, i)
+        let x = inner_x + spec.fx * inner_w
+        let r = spec.radius
+        if age_s <= spec.delay_s {
+            // Bead swelling at the lip before it lets go (single 8-segment fan keeps the
+            // triangle budget safe when many drops hang at once).
+            let d = if spec.delay_s > 0.02 { spec.delay_s } else { 0.02 }
+            let grow = clampf(age_s / d, 0.0, 1.0)
+            let rr = r * (0.35 + 0.62 * grow)
+            fill_circle(mut c, x, lip - rr * 0.25, rr, pal.drip_body, 8u32)
+        } else {
+            let y = drip_y(spec, age_s, lip)
+            let d = y - lip
+            if d < fall {
+                let vy = drip_vy(spec, age_s)
+                let tail = drip_tail_len(vy) + r * 1.7
+                let fade = clampf(1.0 - (d / fall - 0.72) / 0.28, 0.0, 1.0)
+                if fade > 0.02 {
+                    // Tapered tail: thin near the lip, swelling into a glossy round head.
+                    let t1 = y - tail
+                    let t2 = y - tail * 0.62
+                    let t3 = y - tail * 0.28
+                    stroke_line(mut c, x, t1, x, t2, r * 0.60, with_alpha(pal.drip_deep, fade * 0.82), true)
+                    stroke_line(mut c, x, t2, x, t3, r * 0.92, with_alpha(pal.drip_deep, fade * 0.95), true)
+                    stroke_line(mut c, x, t3, x, y, r * 1.22, with_alpha(pal.drip_body, fade), true)
+                    fill_circle(mut c, x, y, r, with_alpha(pal.drip_body, fade), 8u32)
+                    fill_circle(mut c, x - r * 0.26, y - r * 0.24, r * 0.3, with_alpha(pal.drip_gloss, fade * 0.9), 5u32)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+// Animated idle wordmark underline: a two-layer tapered blood ribbon (deep back wave, arterial
+// front wave, glossy travelling glints) flowing beneath "Bloodnotch" in the collapsed notch.
+pub fn paint_brand_wave(mut c: ui.canvas.Ctx, w: f32, h: f32, t_s: f32, pal: Palette) {
+    let steps = 15u32
+    // Back band (deep blood).
+    let i = 0u32
+    while i < steps {
+        let x0 = w * i.to_f32() / steps.to_f32()
+        let x1 = w * (i + 1u32).to_f32() / steps.to_f32()
+        let y0 = brand_wave_y(x0, t_s, 2.4, 30.0, 2.6, 1.5, 0.0)
+        let y1 = brand_wave_y(x1, t_s, 2.4, 30.0, 2.6, 1.5, 0.0)
+        let e0 = clampf(minf(x0, w - x0) / 16.0, 0.0, 1.0)
+        let e1 = clampf(minf(x1, w - x1) / 16.0, 0.0, 1.0)
+        let t0 = with_alpha(pal.drip_deep, e0 * 0.85)
+        let t1 = with_alpha(pal.drip_deep, e1 * 0.85)
+        let b0 = with_alpha(pal.drip_deep, e0 * 0.28)
+        let b1 = with_alpha(pal.drip_deep, e1 * 0.28)
+        c.tri(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x1, h), t0, t1, b1, 0u32)
+        c.tri(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, h), ui.canvas.Pt.new(x0, h), t0, b1, b0, 0u32)
+        i += 1u32
+    }
+    // Front band (fresh arterial blood), slightly faster and opposite phase.
+    let j = 0u32
+    while j < steps {
+        let x0 = w * j.to_f32() / steps.to_f32()
+        let x1 = w * (j + 1u32).to_f32() / steps.to_f32()
+        let y0 = brand_wave_y(x0, t_s, -3.3, 23.0, 4.1, 1.5, 1.7)
+        let y1 = brand_wave_y(x1, t_s, -3.3, 23.0, 4.1, 1.5, 1.7)
+        let e0 = clampf(minf(x0, w - x0) / 14.0, 0.0, 1.0)
+        let e1 = clampf(minf(x1, w - x1) / 14.0, 0.0, 1.0)
+        let t0 = with_alpha(pal.drip_body, e0)
+        let t1 = with_alpha(pal.drip_body, e1)
+        let b0 = with_alpha(pal.drip_deep, e0 * 0.55)
+        let b1 = with_alpha(pal.drip_deep, e1 * 0.55)
+        c.tri(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x1, h), t0, t1, b1, 0u32)
+        c.tri(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, h), ui.canvas.Pt.new(x0, h), t0, b1, b0, 0u32)
+        // Bright crest stroke for a liquid highlight.
+        stroke_line(mut c, x0, y0, x1, y1, 1.1, with_alpha(pal.drip_gloss, minf(e0, e1) * 0.55), true)
+        j += 1u32
+    }
+    // Two travelling glossy beads on the front wave.
+    let k = 0u32
+    while k < 2u32 {
+        let f = t_s * 0.16 + k.to_f32() * 0.47
+        let fx = f - f.to_i64().to_f32()
+        let gx = 10.0 + fx * (w - 20.0)
+        let gy = brand_wave_y(gx, t_s, -3.3, 23.0, 4.1, 1.5, 1.7) - 0.4
+        let edge = clampf(minf(gx, w - gx) / 12.0, 0.0, 1.0)
+        fill_circle(mut c, gx, gy, 1.15, with_alpha(pal.drip_gloss, edge * 0.9), 6u32)
+        k += 1u32
+    }
+}
+
+// ---- Preview wallpaper (snapshot mode only) -----------------------------------------------
+
+// A synthetic desktop with a browser window whose tab strip runs under the notch, so preview
+// PNGs show how the notch overlaps real chrome and how the shadow/corners read.
+pub fn paint_wallpaper(mut c: ui.canvas.Ctx, w: f32, h: f32) {
+    let tl = ui.Color.srgb(24u8, 31u8, 48u8, 1.0)
+    let tr = ui.Color.srgb(45u8, 30u8, 44u8, 1.0)
+    let br = ui.Color.srgb(12u8, 14u8, 22u8, 1.0)
+    let bl = ui.Color.srgb(15u8, 20u8, 32u8, 1.0)
+    let p0 = ui.canvas.Pt.new(0.0, 0.0)
+    let p1 = ui.canvas.Pt.new(w, 0.0)
+    let p2 = ui.canvas.Pt.new(w, h)
+    let p3 = ui.canvas.Pt.new(0.0, h)
+    c.tri(p0, p1, p2, tl, tr, br, 0u32)
+    c.tri(p0, p2, p3, tl, br, bl, 0u32)
+    fill_circle(mut c, w * 0.16, h + 30.0, 190.0, ui.Color.srgb(255u8, 44u8, 62u8, 0.055), 30u32)
+    let wx = 26.0
+    let wy = 8.0
+    let ww = w - 52.0
+    let wh = h - 18.0
+    fill_rect(mut c, wx, wy, ww, wh, ui.Color.srgb(17u8, 20u8, 29u8, 0.94))
+    fill_rect(mut c, wx, wy, ww, 38.0, ui.Color.srgb(255u8, 255u8, 255u8, 0.020))
+    let tab_xs: [f32; 4] = [88.0, 252.0, 410.0, 560.0]
+    let tab_ws: [f32; 4] = [150.0, 144.0, 136.0, 140.0]
+    let ti = 0u32
+    while ti < 4u32 {
+        let tx = tab_xs[ti]
+        let tw = tab_ws[ti]
+        let ink = if ti == 1u32 { ui.Color.srgb(255u8, 58u8, 76u8, 0.14) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.032) }
+        stroke_line(mut c, tx, 27.0, tx + tw, 27.0, 22.0, ink, true)
+        ti += 1u32
+    }
+    fill_rect(mut c, wx + 36.0, wy + 64.0, 210.0, 14.0, ui.Color.srgb(255u8, 255u8, 255u8, 0.055))
+    let li = 0u32
+    while li < 9u32 {
+        let lw = if li % 3u32 == 0u32 { 280.0 } else { 420.0 }
+        fill_rect(mut c, wx + 36.0, wy + 98.0 + li.to_f32() * 22.0, lw, 8.0, ui.Color.srgb(255u8, 255u8, 255u8, 0.028))
+        li += 1u32
+    }
+}

@@ -1,0 +1,698 @@
+namespace bloodnotch
+
+// Unit tests for the Gui runtime state machine: hover intent, pointer events, pinning, tabs,
+// wheel debounce, media buttons, calendar, timer, settings toggles, shelf, drips and hotkeys.
+
+fn ev_move(x: f32, y: f32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 0u64 }
+}
+
+fn ev_leave() -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: -16i32, b: -16i32, t_ns: 0u64 }
+}
+
+fn ev_down(x: f32, y: f32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 0u64 }
+}
+
+fn ev_up(x: f32, y: f32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 0u64 }
+}
+
+fn ev_scroll(dy: i32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0i32, b: dy, t_ns: 0u64 }
+}
+
+fn rt_click(mut g: Gui, x: f32, y: f32) {
+    pointer_event(mut g, ev_down(x, y))
+    pointer_event(mut g, ev_up(x, y))
+}
+
+fn rt_gui() -> Gui {
+    let g = Gui {}
+    g.now_ms = 1000u64
+    g.secs = days_from_civil(2026i64, 12i64, 29i64) * 86400i64 + 14i64 * 3600i64 + 7i64 * 60i64 + 32i64
+    g.lt = local_from_secs(g.secs)
+    g.have_time = true
+    g.cal_y = 2026i64
+    g.cal_m = 12i64
+    g.cal_sel = days_from_civil(2026i64, 12i64, 29i64)
+    g.cal_init = true
+    g.stats = SysSnapshot { has_battery: true, charging: false, on_ac: false, battery: 0.82, cpu: 20.0, mem_frac: 0.4, mem_used_gb: 6.0, mem_total_gb: 15.0, uptime_s: 3600u64 }
+    g.cpu_disp = 20.0
+    g.mem_disp = 40.0
+    g.bat_disp = 82.0
+    g.stats_fresh = true
+    g
+}
+
+// An expanded, pinned Gui whose native window already has the 580x210 surface.
+fn rt_open(page: Page) -> Gui {
+    let g = rt_gui()
+    g.page = page
+    g.pinned = true
+    g.win_big = true
+    g.frame_w = WINDOW_EXP_W
+    g.frame_h = WINDOW_EXP_H
+    g.spring = Spring { pos: 1.0, vel: 0.0, target: 1.0 }
+    g.page_anim = PageAnim { t: 1.0 }
+    g.tab_anim_t = 1.0
+    if Page.index(page) < TAB_COUNT {
+        g.tab_from_x = tab_rect(Page.index(page)).x
+        g.tab_to_x = tab_rect(Page.index(page)).x
+    }
+    g
+}
+
+fn rt_frames(mut g: Gui, n: u64) {
+    let i = 0u64
+    while i < n {
+        g.now_ms += 16u64
+        update(mut g, 0.016, g.now_ms)
+        i += 1u64
+    }
+}
+
+// Window coordinates of a control from its panel-local rect (expanded panel x = 30).
+fn wtab_x(i: u64) -> f32 {
+    let r = tab_rect(i)
+    30.0 + r.x + r.w * 0.5
+}
+
+fn wctl_x(panel_local_x: f32) -> f32 { 30.0 + panel_local_x }
+
+test "hover intent delays opening, then expands; leaving collapses after grace" {
+    let g = rt_gui()
+    pointer_event(mut g, ev_move(50.0, 12.0))
+    assert g.hover && !g.hover_ready
+    assert g.hover_at_ms == g.now_ms + HOVER_INTENT_MS
+    // A pointer just passing over does not pop the notch.
+    update(mut g, 0.016, g.now_ms + 30u64)
+    assert g.spring.target == 0.0 && g.spring.pos == 0.0
+    // Dwell completes the intent at 70 ms.
+    update(mut g, 0.016, g.now_ms + HOVER_INTENT_MS)
+    assert g.hover_ready && g.hover_at_ms == 0u64
+    assert g.spring.target == 1.0
+    rt_frames(mut g, 40)
+    assert g.spring.at_rest() && g.spring.pos == 1.0
+    g.win_big = true
+    g.frame_w = WINDOW_EXP_W
+    g.frame_h = WINDOW_EXP_H
+    // Pointer leaves: grace keeps it open, then it collapses.
+    g.now_ms += 16u64
+    pointer_event(mut g, ev_leave())
+    assert !g.hover && !g.hover_ready
+    assert g.leave_at_ms == g.now_ms + HOVER_GRACE_MS
+    update(mut g, 0.016, g.now_ms + 100u64)
+    assert g.spring.target == 1.0
+    update(mut g, 0.016, g.now_ms + HOVER_GRACE_MS + 1u64)
+    assert g.spring.target == 0.0 && g.leave_at_ms == 0u64
+    rt_frames(mut g, 90)
+    assert g.spring.at_rest() && g.spring.pos == 0.0
+}
+
+test "re-entering during grace cancels the collapse" {
+    let g = rt_gui()
+    pointer_event(mut g, ev_move(50.0, 12.0))
+    update(mut g, 0.016, g.now_ms + HOVER_INTENT_MS)
+    rt_frames(mut g, 30)
+    assert g.spring.pos > 0.9
+    pointer_event(mut g, ev_leave())
+    assert g.leave_at_ms != 0u64
+    g.now_ms += 60u64
+    // Re-enter while already open: no second intent delay.
+    pointer_event(mut g, ev_move(60.0, 14.0))
+    assert g.hover && g.hover_ready && g.leave_at_ms == 0u64
+    update(mut g, 0.016, g.now_ms)
+    assert g.spring.target == 1.0
+}
+
+test "leaving a collapsed notch never opens it and cancels pending intent" {
+    let g = rt_gui()
+    pointer_event(mut g, ev_leave())
+    assert g.leave_at_ms == 0u64
+    rt_frames(mut g, 20)
+    assert g.spring.pos == 0.0 && g.spring.target == 0.0
+    // Enter and leave before the intent fires: nothing happens.
+    pointer_event(mut g, ev_move(40.0, 10.0))
+    assert g.hover_at_ms != 0u64
+    g.now_ms += 20u64
+    pointer_event(mut g, ev_leave())
+    assert !g.hover && !g.hover_ready && g.hover_at_ms == 0u64 && g.leave_at_ms == 0u64
+    rt_frames(mut g, 20)
+    assert g.spring.target == 0.0 && g.spring.pos == 0.0
+}
+
+test "pointer below the panel in the drip-fall zone counts as outside" {
+    let g = rt_open(Page.Media)
+    g.frame_h = WINDOW_DRIP_H
+    pointer_event(mut g, ev_move(300.0, 100.0))
+    assert g.hover
+    // y=260 lies in the transparent drip-fall area below the hover zone (176 + 24).
+    g.now_ms += 16u64
+    pointer_event(mut g, ev_move(300.0, 260.0))
+    assert !g.hover && !g.hover_ready
+    // Still pinned, so no grace timer is armed.
+    assert g.leave_at_ms == 0u64
+    g.now_ms += 100u64
+    pointer_event(mut g, ev_move(300.0, 190.0))
+    assert g.hover
+    // Clicking in the drip-fall void dismisses a pinned notch.
+    g.now_ms += 16u64
+    pointer_event(mut g, ev_down(300.0, 280.0))
+    assert !g.pinned
+    assert g.leave_at_ms != 0u64
+}
+
+test "clicking the collapsed notch pins it open; clicking the body unpins" {
+    let g = rt_gui()
+    rt_click(mut g, 98.0, 15.0)
+    assert g.pinned && g.hover_ready && g.leave_at_ms == 0u64
+    assert g.press == Hit.None
+    rt_frames(mut g, 40)
+    assert g.spring.pos == 1.0
+    g.win_big = true
+    g.frame_w = WINDOW_EXP_W
+    g.frame_h = WINDOW_EXP_H
+    // Click the panel body (media page, above the controls): toggles the pin off.
+    pointer_event(mut g, ev_move(283.0, 50.0))
+    assert g.hover_hit == Hit.Body
+    rt_click(mut g, 283.0, 50.0)
+    assert !g.pinned && g.hover
+    rt_frames(mut g, 20)
+    assert g.spring.pos == 1.0
+    pointer_event(mut g, ev_leave())
+    g.now_ms += HOVER_GRACE_MS + 20u64
+    rt_frames(mut g, 90)
+    assert g.spring.at_rest() && g.spring.pos == 0.0
+}
+
+test "tab pills switch pages, slide the highlight and respect the wheel debounce" {
+    let g = rt_open(Page.Media)
+    assert current_tab_x(g) == tab_rect(0u64).x
+    pointer_event(mut g, ev_move(200.0, 100.0))
+    // Clock tab (index 1).
+    rt_click(mut g, wtab_x(1u64), 151.0)
+    assert g.page == Page.Clock
+    assert g.page_anim.t == 0.0
+    assert g.tab_anim_t == 0.0 && g.tab_to_x == tab_rect(1u64).x
+    rt_frames(mut g, 4)
+    assert g.page_anim.t > 0.2 && g.page_anim.t < 1.0
+    assert g.tab_anim_t > 0.2 && g.tab_anim_t < 1.0
+    rt_frames(mut g, 14)
+    assert g.page_anim.t == 1.0
+    assert g.tab_anim_t == 1.0 && current_tab_x(g) == tab_rect(1u64).x
+    // All five tabs in order.
+    rt_click(mut g, wtab_x(2u64), 151.0)
+    assert g.page == Page.System
+    rt_click(mut g, wtab_x(3u64), 151.0)
+    assert g.page == Page.Timer
+    rt_click(mut g, wtab_x(4u64), 151.0)
+    assert g.page == Page.Calendar
+    rt_click(mut g, wtab_x(0u64), 151.0)
+    assert g.page == Page.Media
+    // Clicking the active tab does not restart the page animation.
+    rt_frames(mut g, 16)
+    rt_click(mut g, wtab_x(0u64), 151.0)
+    assert g.page == Page.Media && g.page_anim.t == 1.0
+    assert g.pinned
+    // Wheel: down (-dy) -> next, up (+dy) -> previous.
+    g.last_wheel_ms = 0u64
+    g.now_ms = 2000u64
+    pointer_event(mut g, ev_scroll(-24i32))
+    assert g.page == Page.Clock
+    // Immediate repeats inside the 140 ms window are ignored.
+    pointer_event(mut g, ev_scroll(-24i32))
+    assert g.page == Page.Clock
+    g.now_ms = 2150u64
+    pointer_event(mut g, ev_scroll(-24i32))
+    assert g.page == Page.System
+    g.now_ms = 2300u64
+    pointer_event(mut g, ev_scroll(24i32))
+    assert g.page == Page.Clock
+    // Wheel at rest (collapsed) does nothing.
+    let g2 = rt_gui()
+    pointer_event(mut g2, ev_scroll(-24i32))
+    assert g2.page == Page.Media
+}
+
+test "brand drop, shelf tray and pin buttons" {
+    let g = rt_open(Page.Media)
+    // Brand drop -> Settings.
+    pointer_event(mut g, ev_move(wctl_x(36.0), 151.0))
+    assert g.hover_hit == Hit.Settings
+    rt_click(mut g, wctl_x(36.0), 151.0)
+    assert g.page == Page.Settings
+    // Tray -> Shelf.
+    rt_frames(mut g, 2)
+    pointer_event(mut g, ev_move(wctl_x(452.0), 151.0))
+    assert g.hover_hit == Hit.Shelf
+    rt_click(mut g, wctl_x(452.0), 151.0)
+    assert g.page == Page.Shelf
+    // Pin button toggles pin without changing page.
+    pointer_event(mut g, ev_move(wctl_x(480.0), 151.0))
+    assert g.hover_hit == Hit.Pin
+    rt_click(mut g, wctl_x(480.0), 151.0)
+    assert !g.pinned
+    assert g.page == Page.Shelf
+    // Disabling the shelf hides the tray button (clicks do nothing) and leaves Shelf for Media.
+    g.pinned = true
+    g.shelf = false
+    rt_click(mut g, wctl_x(452.0), 151.0)
+    assert g.page == Page.Shelf
+}
+
+test "media buttons toggle playback state and request real media keys" {
+    let g = rt_open(Page.Media)
+    pointer_event(mut g, ev_move(30.0 + 198.0, 102.0))
+    assert g.hover_hit == Hit.MediaPlay
+    pointer_event(mut g, ev_down(30.0 + 198.0, 102.0))
+    assert g.playing
+    assert g.send_vk == VK_MEDIA_PLAY_PAUSE
+    assert g.press == Hit.MediaPlay
+    pointer_event(mut g, ev_up(30.0 + 198.0, 102.0))
+    assert g.press == Hit.None
+    g.send_vk = 0u16
+    rt_click(mut g, 30.0 + 198.0, 102.0)
+    assert !g.playing
+    assert g.send_vk == VK_MEDIA_PLAY_PAUSE
+    g.send_vk = 0u16
+    pointer_event(mut g, ev_move(30.0 + 149.0, 102.0))
+    assert g.hover_hit == Hit.MediaPrev
+    rt_click(mut g, 30.0 + 149.0, 102.0)
+    assert g.send_vk == VK_MEDIA_PREV
+    g.send_vk = 0u16
+    pointer_event(mut g, ev_move(30.0 + 247.0, 102.0))
+    assert g.hover_hit == Hit.MediaNext
+    rt_click(mut g, 30.0 + 247.0, 102.0)
+    assert g.send_vk == VK_MEDIA_NEXT
+    assert g.page == Page.Media && g.pinned
+    let g2 = rt_open(Page.Clock)
+    rt_click(mut g2, 30.0 + 198.0, 102.0)
+    assert g2.send_vk == 0u16 && !g2.playing
+}
+
+test "calendar chevrons change months and days select and follow spill-over" {
+    let g = rt_open(Page.Calendar)
+    pointer_event(mut g, ev_move(100.0, 24.0))
+    pointer_event(mut g, ev_move(30.0 + 260.0, 24.0))
+    assert g.hover_hit == Hit.CalNext
+    rt_click(mut g, 30.0 + 260.0, 24.0)
+    assert g.cal_y == 2027i64 && g.cal_m == 1i64
+    rt_click(mut g, 30.0 + 36.0, 24.0)
+    assert g.cal_y == 2026i64 && g.cal_m == 12i64
+    rt_click(mut g, 30.0 + 36.0, 24.0)
+    assert g.cal_y == 2026i64 && g.cal_m == 11i64
+    g.cal_y = 2027i64
+    g.cal_m = 1i64
+    let c5 = cal_cell_rect(5u64)
+    rt_click(mut g, 30.0 + c5.x + c5.w * 0.5, c5.y + c5.h * 0.5)
+    assert g.cal_sel == days_from_civil(2027i64, 1i64, 2i64)
+    assert g.cal_y == 2027i64 && g.cal_m == 1i64
+    let c0 = cal_cell_rect(0u64)
+    rt_click(mut g, 30.0 + c0.x + c0.w * 0.5, c0.y + c0.h * 0.5)
+    assert g.cal_sel == days_from_civil(2026i64, 12i64, 28i64)
+    assert g.cal_y == 2026i64 && g.cal_m == 12i64
+    assert g.pinned && g.page == Page.Calendar
+    let g2 = rt_open(Page.Clock)
+    let c1 = cal_cell_rect(1u64)
+    rt_click(mut g2, 30.0 + c1.x + c1.w * 0.5, c1.y + c1.h * 0.5)
+    assert g2.cal_sel == days_from_civil(2026i64, 12i64, 29i64)
+}
+
+test "timer page controls: presets, start/pause, complete, reset, modes" {
+    let g = rt_open(Page.Timer)
+    // Switch to Stopwatch then back to Timer.
+    rt_click(mut g, wctl_x(123.0), 23.0)
+    assert g.timer.mode == TIMER_MODE_STOPWATCH
+    rt_click(mut g, wctl_x(52.0), 23.0)
+    assert g.timer.mode == TIMER_MODE_COUNTDOWN
+    // Preset 1m.
+    rt_click(mut g, wctl_x(50.0), 118.0)
+    assert g.timer.duration_ms == 60000u64 && g.timer.remaining_ms == 60000u64
+    // Start.
+    g.now_ms = 5000u64
+    rt_click(mut g, wctl_x(402.0), 68.0)
+    assert g.timer.running && g.timer.end_ms == 65000u64
+    // Presets are ignored while running.
+    rt_click(mut g, wctl_x(102.0), 118.0)
+    assert g.timer.duration_ms == 60000u64
+    // Pause keeps the remaining time.
+    g.now_ms = 15000u64
+    rt_click(mut g, wctl_x(402.0), 68.0)
+    assert !g.timer.running && g.timer.remaining_ms == 50000u64
+    // Resume, then complete.
+    g.now_ms = 20000u64
+    rt_click(mut g, wctl_x(402.0), 68.0)
+    assert g.timer.running && g.timer.end_ms == 70000u64
+    assert !timer_tick(mut g.timer, 69999u64)
+    assert timer_tick(mut g.timer, 70000u64)
+    assert g.timer.done && g.timer.remaining_ms == 0u64
+    // Reset button.
+    rt_click(mut g, wctl_x(449.0), 68.0)
+    assert !g.timer.running && !g.timer.done && g.timer.remaining_ms == 60000u64
+    // Stopwatch: start, count, pause, reset.
+    rt_click(mut g, wctl_x(123.0), 23.0)
+    assert g.timer.mode == TIMER_MODE_STOPWATCH
+    g.now_ms = 100000u64
+    rt_click(mut g, wctl_x(402.0), 68.0)
+    assert g.timer.running
+    g.now_ms = 102500u64
+    assert timer_display_ms(g.timer, g.now_ms) == 2500u64
+    rt_click(mut g, wctl_x(402.0), 68.0)
+    assert !g.timer.running && g.timer.accum_ms == 2500u64
+    rt_click(mut g, wctl_x(449.0), 68.0)
+    assert g.timer.accum_ms == 0u64
+    assert g.pinned && g.page == Page.Timer
+}
+
+test "settings cards toggle theme, chime, drips, shelf, agenda and autostart and mark settings dirty" {
+    let g = rt_open(Page.Settings)
+    assert g.theme == 0u8 && g.drips && g.shelf && g.chime && g.agenda_on && !g.autostart && !g.autostart_dirty
+    pointer_event(mut g, ev_move(wctl_x(140.0), 49.0))
+    assert g.hover_hit == Hit.SetTheme
+    rt_click(mut g, wctl_x(140.0), 49.0)
+    assert g.theme == 1u8 && g.settings_dirty && g.page == Page.Settings
+    g.settings_dirty = false
+    rt_click(mut g, wctl_x(140.0), 49.0)
+    assert g.theme == 0u8 && g.settings_dirty
+    // Timer chime switch (top-right card).
+    g.settings_dirty = false
+    pointer_event(mut g, ev_move(wctl_x(380.0), 49.0))
+    assert g.hover_hit == Hit.SetChime
+    rt_click(mut g, wctl_x(380.0), 49.0)
+    assert !g.chime && g.settings_dirty
+    g.settings_dirty = false
+    rt_click(mut g, wctl_x(380.0), 49.0)
+    assert g.chime && g.settings_dirty
+    // Drips off clears an active burst; on again sheds a small page burst.
+    g.drip_kind = DRIP_OPEN
+    g.drip_start_ms = g.now_ms
+    rt_click(mut g, wctl_x(140.0), 82.0)
+    assert !g.drips && g.drip_kind == 0u8 && g.drip_start_ms == 0u64
+    g.now_ms += 500u64
+    rt_click(mut g, wctl_x(140.0), 82.0)
+    assert g.drips && g.drip_kind == DRIP_PAGE
+    // Shelf toggle off marks settings dirty and stays on the settings page.
+    pointer_event(mut g, ev_move(wctl_x(380.0), 82.0))
+    assert g.hover_hit == Hit.SetShelf
+    rt_click(mut g, wctl_x(380.0), 82.0)
+    assert !g.shelf && g.settings_dirty && g.page == Page.Settings
+    g.settings_dirty = false
+    rt_click(mut g, wctl_x(380.0), 82.0)
+    assert g.shelf && g.settings_dirty
+    // Agenda reminders switch: turning it off also clears a reminder that is on screen.
+    g.reminder_text = "14:30 Dentist"
+    g.reminder_until_ms = g.now_ms + 30000u64
+    g.settings_dirty = false
+    pointer_event(mut g, ev_move(wctl_x(140.0), 115.0))
+    assert g.hover_hit == Hit.SetAgenda
+    rt_click(mut g, wctl_x(140.0), 115.0)
+    assert !g.agenda_on && g.settings_dirty && !g.reminder_active() && g.reminder_text == ""
+    g.settings_dirty = false
+    rt_click(mut g, wctl_x(140.0), 115.0)
+    assert g.agenda_on && g.settings_dirty
+    // Autostart switch raises the pending flag for the loop (the registry write happens there).
+    g.settings_dirty = false
+    pointer_event(mut g, ev_move(wctl_x(380.0), 115.0))
+    assert g.hover_hit == Hit.SetAutostart
+    rt_click(mut g, wctl_x(380.0), 115.0)
+    assert g.autostart && g.autostart_dirty && g.settings_dirty
+    g.autostart_dirty = false
+    g.settings_dirty = false
+    rt_click(mut g, wctl_x(380.0), 115.0)
+    assert !g.autostart && g.autostart_dirty && g.settings_dirty
+    // Clicking a card on another page does nothing.
+    let g2 = rt_open(Page.Media)
+    rt_click(mut g2, wctl_x(140.0), 49.0)
+    assert g2.theme == 0u8 && !g2.settings_dirty
+    // Header Quit button quits the app.
+    let g3 = rt_open(Page.Settings)
+    pointer_event(mut g3, ev_move(wctl_x(474.0), 20.0))
+    assert g3.hover_hit == Hit.Quit && hit_is_control(g3.hover_hit)
+    rt_click(mut g3, wctl_x(474.0), 20.0)
+    assert g3.quit && !g3.settings_dirty && g3.pinned
+}
+
+test "agenda reminders fire on the due second, stay for a minute, and outrank media" {
+    let g = rt_gui() // 2026-12-29 14:07:32 local
+    let today = g.lt.days
+    g.agenda.push(AgendaItem { day: today, minutes: 847i32, text: "Dentist appointment" }) // 14:07
+    g.agenda.push(AgendaItem { day: today, minutes: 870i32, text: "Later" })             // 14:30
+    g.agenda.push(AgendaItem { day: today, minutes: -1i32, text: "Pay rent" })            // all day
+    assert agenda_count_day(g.agenda.clone(), today) == 3u64
+    assert g.compact_kind() == COMPACT_BRAND
+    // A tick that does not cross the due second fires nothing.
+    let due_sec = today * 86400i64 + 847i64 * 60i64
+    assert g.secs == due_sec + 32i64
+    assert agenda_due(g.agenda.clone(), g.secs - 1i64, g.secs) == -1i64
+    // Crossing 14:07:00 fires entry 0: reminder text, queued chime and the compact reminder.
+    let hit = agenda_due(g.agenda.clone(), due_sec - 1i64, due_sec)
+    assert hit == 0i64
+    g.now_ms = 5000u64
+    fire_reminder(mut g, hit.to_u64(), g.now_ms)
+    assert g.reminder_active() && g.chime_pending && g.reminder_text == "14:07 Dentist appoint..."
+    assert g.reminder_until_ms == 5000u64 + REMINDER_SHOW_MS
+    assert g.compact_kind() == COMPACT_REMINDER
+    // Media playback does not displace a reminder; a running timer does.
+    g.playing = true
+    assert g.compact_kind() == COMPACT_REMINDER
+    g.timer = TimerState { running: true }
+    assert g.compact_kind() == COMPACT_TIMER
+    g.timer = TimerState {}
+    assert g.compact_kind() == COMPACT_REMINDER
+    // Still active one millisecond before the window ends.
+    update(mut g, 0.016, 5000u64 + REMINDER_SHOW_MS - 1u64)
+    assert g.reminder_active() && g.compact_kind() == COMPACT_REMINDER
+    // At expiry update() clears it and the next activity (media here) gets the pill back.
+    update(mut g, 0.016, 5000u64 + REMINDER_SHOW_MS)
+    assert !g.reminder_active() && g.reminder_text == "" && g.reminder_until_ms == 0u64
+    assert g.compact_kind() == COMPACT_MEDIA
+    g.playing = false
+    assert g.compact_kind() == COMPACT_BRAND
+    // Charging or low battery takes the compact slot from the idle wordmark.
+    g.stats.charging = true
+    g.stats.on_ac = true
+    assert g.compact_kind() == COMPACT_BATTERY
+    g.stats.charging = false
+    g.stats.on_ac = false
+    g.stats.battery = 0.12
+    assert g.compact_kind() == COMPACT_BATTERY
+    g.stats.battery = 0.60
+    assert g.compact_kind() == COMPACT_BRAND
+    // Firing while the island is open and drips are on sheds a small page burst.
+    let g2 = rt_open(Page.Calendar)
+    g2.agenda.push(AgendaItem { day: g2.lt.days, minutes: 870i32, text: "Dentist" })
+    fire_reminder(mut g2, 0u64, g2.now_ms)
+    assert g2.drip_kind == DRIP_PAGE && g2.chime_pending && g2.reminder_text == "14:30 Dentist"
+    // With drips off the reminder still fires but stays quiet visually (no burst).
+    let g3 = rt_open(Page.Calendar)
+    g3.drips = false
+    g3.agenda.push(AgendaItem { day: g3.lt.days, minutes: 870i32, text: "Dentist" })
+    fire_reminder(mut g3, 0u64, g3.now_ms)
+    assert g3.drip_kind == 0u8 && g3.chime_pending
+    // An out-of-range index is ignored.
+    fire_reminder(mut g3, 9u64, g3.now_ms)
+}
+
+test "file drops fill the shelf, select it pinned, and shelf controls work" {
+    // Dropping onto a collapsed notch pins it open and switches to Shelf.
+    let g = rt_gui()
+    let paths: Vec<str> = ["C:\\Users\\demo\\a.txt", "C:\\Users\\demo\\b.pdf", "C:\\Users\\demo\\a.txt"]
+    apply_dropped(mut g, paths, 2000u64)
+    assert g.shelf_items.len() == 2u64
+    assert g.shelf_items[0u64] == "C:\\Users\\demo\\a.txt"
+    assert g.page == Page.Shelf && g.pinned
+    update(mut g, 0.016, 2000u64)
+    assert g.spring.target == 1.0
+    assert g.drip_kind == DRIP_OPEN
+    rt_frames(mut g, 40)
+    assert g.spring.pos == 1.0 && g.drip_kind == DRIP_OPEN
+    g.win_big = true
+    g.frame_w = WINDOW_EXP_W
+    g.frame_h = WINDOW_EXP_H
+    // Page burst when more files are dropped on the already-open shelf page.
+    let more: Vec<str> = ["C:\\Users\\demo\\c.png"]
+    g.drip_kind = 0u8
+    apply_dropped(mut g, more, g.now_ms)
+    assert g.shelf_items.len() == 3u64 && g.drip_kind == DRIP_PAGE
+    // Cap at six files.
+    let extra: Vec<str> = ["C:\\d1", "C:\\d2", "C:\\d3", "C:\\d4", "C:\\d5"]
+    apply_dropped(mut g, extra, g.now_ms)
+    assert g.shelf_items.len() == 6u64
+    // Click a card to open, the × to remove, Clear all to empty.
+    pointer_event(mut g, ev_move(wctl_x(99.0), 53.0))
+    assert g.hover_hit == Hit.ShelfOpen(0u64)
+    rt_click(mut g, wctl_x(99.0), 53.0)
+    assert g.open_index == 0i64
+    g.open_index = -1i64
+    pointer_event(mut g, ev_move(wctl_x(159.0), 47.0))
+    assert g.hover_hit == Hit.ShelfRemove(0u64)
+    rt_click(mut g, wctl_x(159.0), 47.0)
+    assert g.shelf_items.len() == 5u64
+    assert g.shelf_items[0u64] == "C:\\Users\\demo\\b.pdf"
+    rt_click(mut g, wctl_x(462.0), 20.0)
+    assert g.shelf_items.len() == 0u64
+    // Disabled shelf ignores drops.
+    g.shelf = false
+    let ignored: Vec<str> = ["C:\\nope.txt"]
+    apply_dropped(mut g, ignored, g.now_ms)
+    assert g.shelf_items.len() == 0u64
+}
+
+test "drips fire on open and page switch, expire, and can be toggled off" {
+    // Open burst starts when an expansion begins.
+    let g = rt_gui()
+    rt_click(mut g, 98.0, 15.0)
+    rt_frames(mut g, 3)
+    assert g.drip_kind == DRIP_OPEN
+    assert g.drip_start_ms > 0u64 && drip_active(g.drip_kind, g.drip_start_ms, g.now_ms)
+    // After the burst lifetime it clears.
+    g.now_ms = g.drip_start_ms + drip_duration_ms(DRIP_OPEN) - 1u64
+    update(mut g, 0.016, g.now_ms)
+    assert g.drip_kind == DRIP_OPEN
+    g.now_ms = g.drip_start_ms + drip_duration_ms(DRIP_OPEN)
+    update(mut g, 0.016, g.now_ms)
+    assert g.drip_kind == 0u8 && g.drip_start_ms == 0u64
+    // Page switch on an open island starts a page burst.
+    let g2 = rt_open(Page.Media)
+    rt_click(mut g2, wtab_x(2u64), 151.0)
+    assert g2.page == Page.System && g2.drip_kind == DRIP_PAGE
+    // With drips disabled no burst starts on page switch or expansion.
+    let g3 = rt_open(Page.Media)
+    g3.drips = false
+    rt_click(mut g3, wtab_x(1u64), 151.0)
+    assert g3.page == Page.Clock && g3.drip_kind == 0u8
+    let g4 = rt_gui()
+    g4.drips = false
+    rt_click(mut g4, 98.0, 15.0)
+    rt_frames(mut g4, 5)
+    assert g4.spring.target == 1.0 && g4.drip_kind == 0u8
+}
+
+test "hotkeys toggle the pinned notch, toggle the timer, and quit" {
+    let g = rt_gui()
+    hotkey_event(mut g, HOTKEY_TOGGLE, 2000u64)
+    assert g.pinned && !g.hover && g.leave_at_ms == 0u64
+    update(mut g, 0.016, 2000u64)
+    assert g.spring.target == 1.0
+    hotkey_event(mut g, HOTKEY_TOGGLE, 2100u64)
+    assert !g.pinned
+    assert g.leave_at_ms == 2160u64
+    update(mut g, 0.016, 2161u64)
+    assert g.spring.target == 0.0 && g.leave_at_ms == 0u64
+    // Ctrl+Alt+T toggles the countdown timer.
+    hotkey_event(mut g, HOTKEY_TIMER, 3000u64)
+    assert g.timer.running && g.timer.mode == TIMER_MODE_COUNTDOWN
+    hotkey_event(mut g, HOTKEY_TIMER, 4000u64)
+    assert !g.timer.running && g.timer.remaining_ms == 1500000u64 - 1000u64
+    hotkey_event(mut g, 99i32, 4200u64)
+    assert !g.quit
+    hotkey_event(mut g, HOTKEY_QUIT, 4300u64)
+    assert g.quit
+}
+
+test "anim_needed only wakes for motion, tweens, drips, timer-done pulse and equalizer" {
+    let g = rt_gui()
+    assert !anim_needed(g)
+    // Pending hover intent does not require a frame (driven by update ticks).
+    pointer_event(mut g, ev_move(50.0, 12.0))
+    assert !anim_needed(g)
+    pointer_event(mut g, ev_leave())
+    g.spring.target = 1.0
+    assert anim_needed(g)
+    g.spring = Spring { pos: 1.0, vel: 0.0, target: 1.0 }
+    assert !anim_needed(g)
+    g.page_anim.t = 0.5
+    assert anim_needed(g)
+    g.page_anim.t = 1.0
+    assert !anim_needed(g)
+    g.tab_anim_t = 0.5
+    assert anim_needed(g)
+    g.tab_anim_t = 1.0
+    g.drip_kind = DRIP_PAGE
+    assert anim_needed(g)
+    g.drip_kind = 0u8
+    g.cpu_disp = 10.0
+    assert anim_needed(g)
+    g.cpu_disp = 20.0
+    assert !anim_needed(g)
+    // Timer running/done are driven by the loop's 1 s / 10 fps dirty ticks, not continuous frames.
+    g.timer = TimerState { done: true }
+    assert !anim_needed(g)
+    g.timer = TimerState { running: true }
+    assert !anim_needed(g)
+    // Equalizer only while expanded, on the media page, when playing.
+    g.timer = TimerState {}
+    g.page = Page.Media
+    g.playing = true
+    assert anim_needed(g)
+    g.page = Page.Clock
+    assert !anim_needed(g)
+    g.page = Page.Media
+    g.spring.target = 0.0
+    g.spring.pos = 0.0
+    assert !anim_needed(g)
+    g.playing = false
+    assert !anim_needed(g)
+}
+
+test "update tweens stats smoothly toward the sampled values" {
+    let g = rt_gui()
+    g.stats.cpu = 80.0
+    g.stats.mem_frac = 0.7
+    g.stats.battery = 0.5
+    update(mut g, 0.016, g.now_ms)
+    assert g.cpu_disp > 20.0 && g.cpu_disp < 30.0
+    assert g.mem_disp > 40.0 && g.mem_disp < 45.0
+    assert g.bat_disp < 82.0 && g.bat_disp > 77.0
+    let prev = g.cpu_disp
+    update(mut g, 0.0, g.now_ms)
+    assert g.cpu_disp == prev
+    rt_frames(mut g, 80)
+    assert absf(g.cpu_disp - 80.0) < 0.05
+    assert absf(g.mem_disp - 70.0) < 0.05
+    assert absf(g.bat_disp - 50.0) < 0.05
+}
+
+test "non-left buttons and unknown events are ignored" {
+    let g = rt_open(Page.Media)
+    let rx: f32 = (30.0 + 198.0) * 16.0
+    let ry: f32 = 102.0 * 16.0
+    let right = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 65536u32, a: rx.to_i32(), b: ry.to_i32(), t_ns: 0u64 }
+    pointer_event(mut g, right)
+    assert g.send_vk == 0u16 && !g.playing && g.press == Hit.None
+    let tick = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }
+    pointer_event(mut g, tick)
+    assert g.pinned && g.page == Page.Media
+}
+
+test "preview state renders deterministic content for snapshots" {
+    let g = preview_state(Page.System, 1.0)
+    assert g.preview_bg
+    assert g.frame_w == PREVIEW_W && g.frame_h == PREVIEW_H
+    assert g.page == Page.System && g.spring.pos == 1.0
+    assert g.theme == 0u8 && g.drips && g.shelf
+    assert g.lt.y == 2026i64 && g.lt.mo == 12i64 && g.lt.d == 29i64
+    assert g.lt.h == 14i64 && g.lt.mi == 7i64 && g.lt.s == 32i64
+    assert g.cal_sel == days_from_civil(2026i64, 12i64, 29i64)
+    assert g.stats.cpu == 23.4 && g.stats.battery == 0.82
+    assert g.cpu_disp == 23.4 && g.bat_disp == 82.0
+    let gt = preview_state(Page.Timer, 1.0)
+    assert gt.timer.running && gt.timer.mode == TIMER_MODE_COUNTDOWN
+    assert fmt_mmss(timer_display_ms(gt.timer, gt.now_ms)) == "15:30"
+    let gs = preview_state(Page.Shelf, 1.0)
+    assert gs.shelf_items.len() == 3u64
+    assert file_display_name(gs.shelf_items[0u64].clone()) == "Quarterly plan.pdf"
+    let gc = preview_state(Page.Media, 0.0)
+    assert gc.playing == false && gc.spring.pos == 0.0
+    // Sample agenda: three entries on the selected preview day, one later in the week.
+    assert g.agenda.len() == 4u64
+    assert agenda_count_day(g.agenda.clone(), g.cal_sel) == 3u64
+    // Preview system stats show charging, so the collapsed preview's compact kind is the battery
+    // activity until a snapshot turns charging off to reveal the idle wordmark.
+    assert g.compact_kind() == COMPACT_BATTERY
+    assert gc.compact_kind() == COMPACT_BATTERY
+    gc.stats.charging = false
+    assert gc.compact_kind() == COMPACT_BRAND
+}

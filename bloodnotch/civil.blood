@@ -1,0 +1,247 @@
+namespace bloodnotch
+
+// Pure civil-date / clock / calendar math for Bloodnotch.
+// No services, no UI: every function here is deterministic and unit-tested.
+
+@derive(Copy, Eq, Show)
+pub struct Date {
+    pub y: i64
+    pub m: i64
+    pub d: i64
+}
+
+// One local wall-clock instant split into display parts. `wday` is Monday = 0 .. Sunday = 6.
+// `days` is the count of days since 1970-01-01 in the same local calendar.
+@derive(Copy, Eq, Show)
+pub struct LocalTime {
+    pub y: i64
+    pub mo: i64
+    pub d: i64
+    pub h: i64
+    pub mi: i64
+    pub s: i64
+    pub wday: i64
+    pub days: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct CalCell {
+    pub y: i64
+    pub m: i64
+    pub d: i64
+    // Absolute day number (days since 1970-01-01) for selection/click handling.
+    pub abs: i64
+    pub in_month: bool
+}
+
+pub struct CalGrid {
+    pub y: i64
+    pub m: i64
+    pub cells: Vec<CalCell>
+}
+
+pub fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
+}
+
+pub fn floor_mod(a: i64, b: i64) -> i64 {
+    a - floor_div(a, b) * b
+}
+
+pub fn is_leap(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || y % 400i64 == 0i64
+}
+
+pub fn days_in_month(y: i64, m: i64) -> i64 {
+    let mm = m
+    if mm == 2i64 { if is_leap(y) { 29i64 } else { 28i64 } }
+    else if mm == 4i64 || mm == 6i64 || mm == 9i64 || mm == 11i64 { 30i64 }
+    else { 31i64 }
+}
+
+pub fn days_in_year(y: i64) -> i64 {
+    if is_leap(y) { 366i64 } else { 365i64 }
+}
+
+// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's days_from_civil).
+pub fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2i64 { y0 - 1i64 } else { y0 }
+    let era = floor_div(y, 400i64)
+    let yoe = y - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+// Inverse of days_from_civil.
+pub fn civil_from_days(z0: i64) -> Date {
+    let z = z0 + 719468i64
+    let era = floor_div(z, 146097i64)
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let yr = if m <= 2i64 { y + 1i64 } else { y }
+    Date { y: yr, m, d }
+}
+
+// Monday = 0 .. Sunday = 6 for a day number (1970-01-01 was a Thursday = 3).
+pub fn wday_monday(days: i64) -> i64 {
+    floor_mod(days + 3i64, 7i64)
+}
+
+// Build local display parts from Unix seconds already shifted into the local zone.
+pub fn local_from_secs(local_secs: i64) -> LocalTime {
+    let days = floor_div(local_secs, 86400i64)
+    let tod = local_secs - days * 86400i64
+    let h = tod / 3600i64
+    let mi = (tod % 3600i64) / 60i64
+    let s = tod % 60i64
+    let dt = civil_from_days(days)
+    LocalTime { y: dt.y, mo: dt.m, d: dt.d, h, mi, s, wday: wday_monday(days), days }
+}
+
+// ISO-8601 week number and week-numbering year. The week belongs to the year that contains
+// its Thursday; week 1 is the week containing January 4.
+pub fn iso_week(y: i64, m: i64, d: i64) -> (i64, i64) {
+    let days = days_from_civil(y, m, d)
+    let wd = wday_monday(days)
+    let thu = days - wd + 3i64
+    let iso_year = civil_from_days(thu).y
+    let jan1 = days_from_civil(iso_year, 1i64, 1i64)
+    let week = floor_div(thu - jan1, 7i64) + 1i64
+    (iso_year, week)
+}
+
+pub fn day_of_year(y: i64, m: i64, d: i64) -> i64 {
+    days_from_civil(y, m, d) - days_from_civil(y, 1i64, 1i64) + 1i64
+}
+
+pub fn pad2(n: i64) -> str {
+    if n < 0i64 { return std.text.show(n) }
+    if n < 10i64 { std.text.join(["0", std.text.show(n)], "") } else { std.text.show(n) }
+}
+
+// "HH:MM" in 24-hour local time.
+pub fn hhmm(lt: LocalTime) -> str {
+    std.text.join([pad2(lt.h), ":", pad2(lt.mi)], "")
+}
+
+pub fn ss(lt: LocalTime) -> str {
+    pad2(lt.s)
+}
+
+pub fn month_name(m: i64) -> str {
+    if m == 1i64 { "January" } else if m == 2i64 { "February" } else if m == 3i64 { "March" }
+    else if m == 4i64 { "April" } else if m == 5i64 { "May" } else if m == 6i64 { "June" }
+    else if m == 7i64 { "July" } else if m == 8i64 { "August" } else if m == 9i64 { "September" }
+    else if m == 10i64 { "October" } else if m == 11i64 { "November" } else if m == 12i64 { "December" }
+    else { "" }
+}
+
+pub fn weekday_name(wday: i64) -> str {
+    let w = floor_mod(wday, 7i64)
+    if w == 0i64 { "Monday" } else if w == 1i64 { "Tuesday" } else if w == 2i64 { "Wednesday" }
+    else if w == 3i64 { "Thursday" } else if w == 4i64 { "Friday" } else if w == 5i64 { "Saturday" }
+    else { "Sunday" }
+}
+
+// "29 December 2026"
+pub fn date_dmy(y: i64, m: i64, d: i64) -> str {
+    std.text.join([std.text.show(d), " ", month_name(m), " ", std.text.show(y)], "")
+}
+
+// "Tuesday · 29 December 2026"
+pub fn date_long(lt: LocalTime) -> str {
+    std.text.join([weekday_name(lt.wday), " · ", date_dmy(lt.y, lt.mo, lt.d)], "")
+}
+
+// "December 2026"
+pub fn month_title(y: i64, m: i64) -> str {
+    std.text.join([month_name(m), " ", std.text.show(y)], "")
+}
+
+// Shifts (year, month) by `delta` months (month is 1..12).
+pub fn shift_month(y: i64, m: i64, delta: i64) -> (i64, i64) {
+    let idx = y * 12i64 + (m - 1i64) + delta
+    let ny = floor_div(idx, 12i64)
+    let nm = idx - ny * 12i64 + 1i64
+    (ny, nm)
+}
+
+// Six-week Monday-first calendar grid for (y, m), padded with adjacent-month days.
+pub fn calendar_grid(y: i64, m: i64) -> CalGrid {
+    let first = days_from_civil(y, m, 1i64)
+    let lead = wday_monday(first)
+    let start = first - lead
+    let cells: Vec<CalCell> = []
+    let i = 0i64
+    while i < 42i64 {
+        let abs = start + i
+        let dt = civil_from_days(abs)
+        cells.push(CalCell { y: dt.y, m: dt.m, d: dt.d, abs, in_month: dt.y == y && dt.m == m })
+        i += 1i64
+    }
+    CalGrid { y, m, cells }
+}
+
+// Fraction of the day elapsed, 0..1.
+pub fn day_progress(lt: LocalTime) -> f32 {
+    let secs = lt.h * 3600i64 + lt.mi * 60i64 + lt.s
+    (secs.to_f32() / 86400.0)
+}
+
+// "3h 24m" / "2d 3h" / "24m" / "12s"
+pub fn uptime_str(secs: u64) -> str {
+    let days = secs / 86400u64
+    let hours = (secs % 86400u64) / 3600u64
+    let mins = (secs % 3600u64) / 60u64
+    if days > 0u64 {
+        std.text.join([std.text.show(days), "d ", std.text.show(hours), "h"], "")
+    } else if hours > 0u64 {
+        std.text.join([std.text.show(hours), "h ", pad2(mins.to_i64()), "m"], "")
+    } else if mins > 0u64 {
+        std.text.join([std.text.show(mins), "m"], "")
+    } else {
+        std.text.join([std.text.show(secs), "s"], "")
+    }
+}
+
+// One decimal place of a non-negative value, e.g. 12.34 -> "12.3".
+pub fn one_decimal(v: f32) -> str {
+    if !(v > 0.0) { return "0.0" }
+    let tenths = (v * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    std.text.join([std.text.show(whole), ".", std.text.show(frac)], "")
+}
+
+// 0..1 fraction as a rounded whole percent, e.g. 0.826 -> "83%".
+pub fn pct_str(frac: f32) -> str {
+    let f = frac
+    if !(f > 0.0) { f = 0.0 }
+    if f > 1.0 { f = 1.0 }
+    let p = (f * 100.0 + 0.5).to_u64()
+    std.text.join([std.text.show(p), "%"], "")
+}
+
+// Bytes as GiB with one decimal, e.g. "7.4".
+pub fn gib_str(bytes: u64) -> str {
+    let tenths = (bytes * 10u64) / 1073741824u64
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    std.text.join([std.text.show(whole), ".", std.text.show(frac)], "")
+}
+
+// Three-letter weekday header for calendar columns (Monday first).
+pub fn weekday_initial(wday: i64) -> str {
+    let w = floor_mod(wday, 7i64)
+    if w == 0i64 { "M" } else if w == 1i64 { "T" } else if w == 2i64 { "W" }
+    else if w == 3i64 { "T" } else if w == 4i64 { "F" } else if w == 5i64 { "S" } else { "S" }
+}

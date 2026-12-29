@@ -1,0 +1,136 @@
+name: Release
+
+# Tag push (v*) or manual dispatch: builds and tests Bloodnotch on Windows, embeds the icon and
+# version resource, packages the portable zip + per-user NSIS installer, writes SHA256SUMS.txt
+# and publishes a GitHub Release with those assets.
+#
+# Builds are UNSIGNED (no code signing). Windows SmartScreen may warn on first run; release
+# notes explain how to continue (More info -> Run anyway) and how to verify SHA-256.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (without leading v)"
+        required: false
+        default: "0.2.0"
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.23"
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $v = "${{ github.ref_name }}".TrimStart("v")
+          } elseif ("${{ inputs.version }}" -ne "") {
+            $v = "${{ inputs.version }}"
+          } else {
+            $v = "0.2.0"
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Version: $v"
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install-blood.ps1"
+          pwsh -NoProfile -File "$env:RUNNER_TEMP\install-blood.ps1" -Version "$env:BLOOD_VERSION" -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install NSIS (installer compiler)
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          "${env:ProgramFiles(x86)}\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Check, test, build, embed resources and snapshots
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/build.ps1 -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Package (portable zip + NSIS installer + SHA256SUMS, unsigned)
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/package.ps1 -SkipBuild -RequireInstaller -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Verify artifacts
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          foreach ($f in @("dist\bloodnotch.exe", "dist\chime.wav", "dist\Bloodnotch-$v-portable.zip", "dist\Bloodnotch-$v-setup.exe", "dist\SHA256SUMS.txt")) {
+            if (-not (Test-Path $f)) { throw "missing artifact: $f" }
+            "{0,-42} {1,10:N0} bytes" -f $f, (Get-Item $f).Length
+          }
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodnotch-release-${{ steps.ver.outputs.version }}
+          path: |
+            dist/bloodnotch.exe
+            dist/chime.wav
+            dist/Bloodnotch-*-portable.zip
+            dist/Bloodnotch-*-setup.exe
+            dist/SHA256SUMS.txt
+            dist/preview/*.png
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $tag = "v$v"
+          $assets = @(
+            "dist\bloodnotch.exe",
+            "dist\chime.wav",
+            "dist\Bloodnotch-$v-portable.zip",
+            "dist\Bloodnotch-$v-setup.exe",
+            "dist\SHA256SUMS.txt"
+          )
+          $notes = @(
+            "**Bloodnotch $v** - a native macOS-style notch for Windows, written in pure Blood 0.0.23.",
+            "",
+            "This build is **unsigned** (no code signing). Windows SmartScreen may show `Windows protected your PC` the first time: choose **More info -> Run anyway**. You can verify downloads against ``SHA256SUMS.txt``.",
+            "",
+            "### What's inside",
+            "- Full blood theme (oxblood lacquer, crimson rim and shadow) with **Classic black** as a switchable theme",
+            "- Animated idle wordmark: `Bloodnotch` with a letter ripple and red shimmer above a flowing blood wave ribbon",
+            "- Falling blood on open, page switch, timer completion, reminder and shelf drop (toggleable)",
+            "- Media controls, Clock + analog face, System stats, Calendar and Timer/Stopwatch pages",
+            "- Timer / reminder chime (``chime.wav``) and local agenda reminders from ``%LOCALAPPDATA%\Bloodnotch\agenda.txt``",
+            "- Compact live activities in the collapsed notch: timer ring, reminder bell, mini equalizer, charging / low-battery glyph, or the idle wordmark",
+            "- File Shelf: drag files onto the notch to hold them; open, remove or clear",
+            "- Settings (click the blood drop): Blood theme, Timer chime, Blood drips, File shelf, Agenda reminders, Start with Windows, Quit; persisted to ``%LOCALAPPDATA%\Bloodnotch\settings.json``",
+            "- Hotkeys: Ctrl+Alt+N toggle pin, Ctrl+Alt+T timer start/pause, Ctrl+Alt+Q quit",
+            "",
+            "### Downloads",
+            "- ``Bloodnotch-$v-setup.exe`` - per-user installer (no admin): Start Menu shortcuts, uninstaller, optional sign-in start; installs ``chime.wav`` next to the exe",
+            "- ``Bloodnotch-$v-portable.zip`` - portable folder: ``bloodnotch.exe`` + ``chime.wav`` + README, LICENSE, CHANGELOG",
+            "- ``bloodnotch.exe`` + ``chime.wav`` - the executable and its alert sound, side by side (missing chime falls back to a Windows system sound)",
+            "- ``SHA256SUMS.txt`` - SHA-256 checksums for the files above",
+            "",
+            "### Requirements",
+            "64-bit Windows 10 or 11. The installer is per-user (no admin); the portable zip needs no install. MIT licensed. See the README for the full tour, settings, ``agenda.txt`` format and hotkeys."
+          ) -join "`n"
+          $existing = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+            gh release edit $tag --title "Bloodnotch $v" --notes $notes
+          } else {
+            gh release create $tag @assets --title "Bloodnotch $v" --notes $notes --target $env:GITHUB_SHA
+          }

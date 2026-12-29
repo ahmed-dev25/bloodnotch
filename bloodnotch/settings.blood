@@ -1,0 +1,120 @@
+namespace bloodnotch
+
+// Persisted Bloodnotch settings in %LOCALAPPDATA%\Bloodnotch\settings.json.
+// A tiny hand-written JSON object with tolerant parsing so missing/unknown fields fall back to
+// defaults. theme: 0 = Blood, 1 = Classic black. chime: timer / reminder alert sound. agenda:
+// agenda.txt reminders. autostart: launch Bloodnotch when signing in (HKCU Run value).
+
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    pub theme: u8 = 0u8
+    pub drips: bool = true
+    pub shelf: bool = true
+    pub chime: bool = true
+    pub agenda: bool = true
+    pub autostart: bool = false
+}
+
+pub fn Settings.is_classic(s: Settings) -> bool { s.theme == 1u8 }
+
+pub fn theme_name(theme: u8) -> str {
+    if theme == 1u8 { "Classic" } else { "Blood" }
+}
+
+// Value token after `"key":` (string contents or bare token up to , } or whitespace).
+fn value_token(raw: str, start: u64) -> str {
+    let p = start
+    while p < raw.len() && (raw.byte(p) == 32u8 || raw.byte(p) == 10u8 || raw.byte(p) == 13u8 || raw.byte(p) == 9u8) {
+        p += 1u64
+    }
+    if p >= raw.len() { return "" }
+    if raw.byte(p) == 34u8 {
+        let q = p + 1u64
+        while q < raw.len() && raw.byte(q) != 34u8 { q += 1u64 }
+        if q <= raw.len() { return raw[p + 1u64..q].clone() }
+        return ""
+    }
+    let e = p
+    while e < raw.len() {
+        let b = raw.byte(e)
+        if b == 44u8 || b == 125u8 || b == 32u8 || b == 10u8 || b == 13u8 { break }
+        e += 1u64
+    }
+    raw[p..e].clone()
+}
+
+// Boolean field `key` (quoted, e.g. "\"drips\""); missing key keeps `fallback`.
+fn bool_key(raw: str, key: str, fallback: bool) -> bool {
+    let at = try { raw.find(key)? } catch { e => raw.len() }
+    if at >= raw.len() { return fallback }
+    let colon = try { raw[at..raw.len()].find(":")? } catch { e => 0u64 }
+    if colon == 0u64 { return fallback }
+    let v = value_token(raw, at + colon + 1u64)
+    v == "true" || v == "1"
+}
+
+// Pure parser used by load_settings and unit tests.
+pub fn parse_settings(raw: str) -> Settings {
+    let s = Settings {}
+    // The writer emits `"theme": "blood"` on its own line; find the key without relying on
+    // leading newlines so hand-edited or compact files both work.
+    let theme_at = try { raw.find("\"theme\"")? } catch { e => raw.len() }
+    if theme_at < raw.len() {
+        let colon = try { raw[theme_at..raw.len()].find(":")? } catch { e => 0u64 }
+        if colon > 0u64 {
+            let v = value_token(raw, theme_at + colon + 1u64)
+            if v == "classic" || v == "1" { s.theme = 1u8 } else { s.theme = 0u8 }
+        }
+    }
+    s.drips = bool_key(raw, "\"drips\"", true)
+    s.shelf = bool_key(raw, "\"shelf\"", true)
+    s.chime = bool_key(raw, "\"chime\"", true)
+    s.agenda = bool_key(raw, "\"agenda\"", true)
+    s.autostart = bool_key(raw, "\"autostart\"", false)
+    s
+}
+
+pub fn serialize_settings(s: Settings) -> str {
+    let theme = if s.theme == 1u8 { "classic" } else { "blood" }
+    let drips = if s.drips { "true" } else { "false" }
+    let shelf = if s.shelf { "true" } else { "false" }
+    let chime = if s.chime { "true" } else { "false" }
+    let agenda = if s.agenda { "true" } else { "false" }
+    let autostart = if s.autostart { "true" } else { "false" }
+    std.text.join(["{\n  \"theme\": \"", theme, "\",\n  \"drips\": ", drips, ",\n  \"shelf\": ", shelf, ",\n  \"chime\": ", chime, ",\n  \"agenda\": ", agenda, ",\n  \"autostart\": ", autostart, "\n}\n"], "")
+}
+
+// BLOODNOTCH_DATA_DIR overrides the settings directory (used by the smoke test so it never
+// touches real user settings); otherwise %LOCALAPPDATA%\Bloodnotch.
+pub fn settings_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODNOTCH_DATA_DIR") {
+        .Some(d) => d.clone(),
+        .None => match std.sys.Env.var("LOCALAPPDATA") {
+            .Some(base) => std.text.join([base.clone(), "\\Bloodnotch"], ""),
+            .None => "",
+        }
+    }
+}
+
+pub fn settings_path() -> str needs { std.sys.Env } {
+    let d = settings_dir()
+    if d.is_empty() { return "" }
+    std.text.join([d, "\\settings.json"], "")
+}
+
+pub fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } {
+    let p = settings_path()
+    if p.is_empty() { return Settings {} }
+    let raw = try { std.sys.Fs.read_text(p)? } catch { e => "" }
+    if raw.is_empty() { return Settings {} }
+    parse_settings(raw)
+}
+
+pub fn save_settings(s: Settings) needs { std.sys.Env, std.sys.Fs } {
+    let p = settings_path()
+    if p.is_empty() { return }
+    let dir = settings_dir()
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { e => false }
+    let text = serialize_settings(s)
+    let _ = try { std.sys.Fs.write_atomic(p, std.bytes.of_str(text).view_of())?; true } catch { e => false }
+}

@@ -1,0 +1,183 @@
+namespace bloodnotch
+
+// Unit tests for the FFI struct layouts and pure Win32 result decoding.
+
+test "FFI struct sizes match the Win32 x64 ABI" {
+    assert std.mem.size_of<SystemPowerStatus>() == 12u64
+    assert std.mem.size_of<FileTime>() == 8u64
+    assert std.mem.size_of<MemoryStatusEx>() == 64u64
+    assert std.mem.size_of<Input>() == 40u64
+    assert std.mem.size_of<WinRect>() == 16u64
+    assert std.mem.size_of<MonitorInfo>() == 40u64
+}
+
+test "filetime_u64 combines low and high halves" {
+    assert filetime_u64(FileTime { low: 1u32, high: 0u32 }) == 1u64
+    assert filetime_u64(FileTime { low: 0u32, high: 1u32 }) == 4294967296u64
+    assert filetime_u64(FileTime { low: 2u32, high: 3u32 }) == 12884901890u64
+}
+
+test "decode_battery handles battery, charging, AC and no-battery desktops" {
+    // 82% on battery.
+    let b1 = decode_battery(SystemPowerStatus { ac_line: 0u8, battery_flag: 1u8, battery_pct: 82u8 })
+    assert b1.has_battery && !b1.charging && !b1.on_ac
+    assert absf(b1.pct - 0.82) < 0.0001
+    // Charging on AC.
+    let b2 = decode_battery(SystemPowerStatus { ac_line: 1u8, battery_flag: 9u8, battery_pct: 45u8 })
+    assert b2.has_battery && b2.charging && b2.on_ac
+    assert absf(b2.pct - 0.45) < 0.0001
+    // Desktop: BATTERY_FLAG_NO_BATTERY (128), percentage unknown (255).
+    let b3 = decode_battery(SystemPowerStatus { ac_line: 1u8, battery_flag: 128u8, battery_pct: 255u8 })
+    assert !b3.has_battery && !b3.charging && b3.on_ac
+    assert b3.pct == 1.0
+    // Unknown AC status.
+    let b4 = decode_battery(SystemPowerStatus { ac_line: 255u8, battery_flag: 0u8, battery_pct: 50u8 })
+    assert !b4.on_ac && absf(b4.pct - 0.5) < 0.0001
+}
+
+test "decode_memory computes used fraction and GiB values" {
+    let gi = 1073741824u64
+    let m = decode_memory(MemoryStatusEx { total_phys: 16u64 * gi, avail_phys: 8u64 * gi })
+    assert absf(m.frac - 0.5) < 0.0001
+    assert absf(m.used_gb - 8.0) < 0.0001
+    assert absf(m.total_gb - 16.0) < 0.0001
+    // Available larger than total (bad data) clamps used to zero, never negative.
+    let m2 = decode_memory(MemoryStatusEx { total_phys: 4u64 * gi, avail_phys: 9u64 * gi })
+    assert m2.frac == 0.0 && m2.used_gb == 0.0
+    // Zero total is safe.
+    let m3 = decode_memory(MemoryStatusEx {})
+    assert m3.frac == 0.0 && m3.total_gb == 0.0
+}
+
+test "cpu_percent computes busy share from cumulative counters" {
+    // 100 ticks elapsed, 70 idle, 30 busy -> 30%.
+    let p = CpuSample { idle: 1000u64, total: 2000u64 }
+    let c = CpuSample { idle: 1070u64, total: 2100u64 }
+    assert absf(cpu_percent(p, c) - 30.0) < 0.0001
+    // Fully idle -> 0%, half busy -> 50%, fully busy -> 100%.
+    assert cpu_percent(CpuSample { idle: 0u64, total: 0u64 }, CpuSample { idle: 100u64, total: 100u64 }) == 0.0
+    assert absf(cpu_percent(CpuSample { idle: 0u64, total: 0u64 }, CpuSample { idle: 50u64, total: 100u64 }) - 50.0) < 0.0001
+    assert cpu_percent(CpuSample { idle: 0u64, total: 0u64 }, CpuSample { idle: 0u64, total: 100u64 }) == 100.0
+    // Counter reset / same sample -> 0%.
+    assert cpu_percent(CpuSample { idle: 500u64, total: 900u64 }, CpuSample { idle: 100u64, total: 200u64 }) == 0.0
+    // Kernel-inclusive idle exceeding total is clamped to fully idle.
+    assert cpu_percent(CpuSample { idle: 900u64, total: 1000u64 }, CpuSample { idle: 1200u64, total: 1050u64 }) == 0.0
+    // Idle delta larger than total delta but still increasing both: busy clamps at 0.
+    assert cpu_percent(CpuSample { idle: 0u64, total: 100u64 }, CpuSample { idle: 80u64, total: 150u64 }) == 0.0
+}
+
+test "fullscreen_decision matches only borderless monitor-covering windows" {
+    let mon = MonitorInfo { cb_size: 40u32, mon_left: 0i32, mon_top: 0i32, mon_right: 1920i32, mon_bottom: 1080i32, work_left: 0i32, work_top: 0i32, work_right: 1920i32, work_bottom: 1032i32, flags: 1u32 }
+    let full = WinRect { left: 0i32, top: 0i32, right: 1920i32, bottom: 1080i32 }
+    // Fullscreen game / F11 browser: no caption or not maximized.
+    let ws_popup: i64 = 0x80000000i64
+    let ws_visible: i64 = 0x10000000i64
+    assert fullscreen_decision(full, mon, ws_popup | ws_visible)
+    let ws_overlapped: i64 = 0x00CF0000i64
+    assert fullscreen_decision(full, mon, ws_overlapped)
+    // Maximized captioned window is not fullscreen, even if it covers the monitor
+    // (auto-hide taskbar makes the work area equal the monitor).
+    let ws_maximized: i64 = 0x01000000i64
+    let ws_caption: i64 = 0x00C00000i64
+    assert !fullscreen_decision(full, mon, ws_overlapped | ws_maximized | ws_caption)
+    // Normal window or one that does not reach the monitor edges.
+    let small = WinRect { left: 100i32, top: 40i32, right: 1500i32, bottom: 1040i32 }
+    assert !fullscreen_decision(small, mon, ws_overlapped)
+    let short = WinRect { left: 0i32, top: 0i32, right: 1920i32, bottom: 1032i32 }
+    assert !fullscreen_decision(short, mon, ws_popup | ws_visible)
+    // One-pixel tolerance on each edge.
+    let almost = WinRect { left: 1i32, top: 0i32, right: 1919i32, bottom: 1080i32 }
+    assert fullscreen_decision(almost, mon, ws_popup | ws_visible)
+}
+
+test "UTF-16 class names match desktop shell classes" {
+    let name = "Progman"
+    let buf: [u16; 8] = [80u16, 114u16, 111u16, 103u16, 109u16, 97u16, 110u16, 0u16]
+    assert utf16_eq_ascii(buf[0u64..8u64], 7i32, name)
+    assert !utf16_eq_ascii(buf[0u64..8u64], 7i32, "Progma")
+    assert !utf16_eq_ascii(buf[0u64..8u64], 7i32, "Progmbn")
+    assert is_desktop_class(buf[0u64..8u64], 7i32)
+    let worker: [u16; 7] = [87u16, 111u16, 114u16, 107u16, 101u16, 114u16, 87u16]
+    assert is_desktop_class(worker[0u64..7u64], 7i32)
+    let chrome: [u16; 6] = [67u16, 104u16, 114u16, 111u16, 109u16, 101u16]
+    assert !is_desktop_class(chrome[0u64..6u64], 6i32)
+}
+
+test "media actions map to virtual keys and inputs are keyboard events" {
+    assert media_vk(1i32) == VK_MEDIA_PREV
+    assert media_vk(2i32) == VK_MEDIA_PLAY_PAUSE
+    assert media_vk(3i32) == VK_MEDIA_NEXT
+    assert media_vk(0i32) == 0u16
+    assert media_vk(9i32) == 0u16
+    let down = make_key_input(VK_MEDIA_NEXT, 0u32)
+    assert down.kind == INPUT_KEYBOARD && down.w_vk == VK_MEDIA_NEXT && down.flags == 0u32
+    let up = make_key_input(VK_MEDIA_PLAY_PAUSE, KEYEVENTF_KEYUP)
+    assert up.w_vk == 0xB3u16 && up.flags == KEYEVENTF_KEYUP
+    assert SIZEOF_INPUT == 40i32
+}
+
+test "UTF-16 conversion round-trips ASCII, accented and non-BMP text" {
+    let a = utf16_from_str("Bloodnotch")
+    assert a.len() == 11u64 && a[0u64] == 66u16 && a[9u64] == 104u16 && a[10u64] == 0u16
+    assert utf16_to_str(a.view_of(), 10u64) == "Bloodnotch"
+    // Accented BMP characters.
+    let b = utf16_from_str("café")
+    assert b.len() == 5u64
+    assert utf16_to_str(b.view_of(), 4u64) == "café"
+    // Non-BMP emoji becomes a surrogate pair and decodes back.
+    let c = utf16_from_str("a😀b")
+    assert c.len() == 5u64
+    assert c[1u64] >= 0xD800u16 && c[2u64] >= 0xDC00u16
+    assert utf16_to_str(c.view_of(), 4u64) == "a😀b"
+    // NUL terminates decoding early.
+    let d: [u16; 4] = [65u16, 0u16, 66u16, 0u16]
+    assert utf16_to_str(d[0u64..4u64], 4u64) == "A"
+    // Empty input.
+    assert utf16_to_str(d[0u64..4u64], 0u64) == ""
+}
+
+test "parent_dir splits a Windows executable path into its folder" {
+    assert parent_dir("C:\\Users\\demo\\AppData\\Local\\Programs\\Bloodnotch\\bloodnotch.exe") == "C:\\Users\\demo\\AppData\\Local\\Programs\\Bloodnotch"
+    assert parent_dir("C:\\bloodnotch.exe") == "C:"
+    assert parent_dir("C:/Apps/Notch/bloodnotch.exe") == "C:/Apps/Notch"
+    assert parent_dir("bloodnotch.exe") == ""
+    assert parent_dir("") == ""
+    assert parent_dir("\\bloodnotch.exe") == ""
+}
+
+test "fixed UTF-16 property-name buffers are NUL-padded" {
+    let p = utf16_z32("BloodnotchDrop")
+    assert p[0u64] == 66u16
+    assert p[13u64] == 112u16
+    assert p[14u64] == 0u16 && p[31u64] == 0u16
+    let q = utf16_z64("Bloodnotch")
+    assert q[10u64] == 0u16 && q[63u64] == 0u16
+    let r = utf16_z256("x")
+    assert r[0u64] == 120u16 && r[1u64] == 0u16 && r[255u64] == 0u16
+    // Overlong input is truncated, never overflows the array.
+    let long = utf16_z32("0123456789012345678901234567890123456789")
+    assert long[30u64] == 48u16 && long[31u64] == 0u16
+}
+
+@tag("native") test "SysMonitor samples real values without trapping" {
+    provide { WinSys } {
+        let m = SysMonitor.new()
+        let s = m.sample()
+        // A desktop or laptop always has sane non-negative readings.
+        assert s.cpu >= 0.0 && s.cpu <= 100.0
+        assert s.mem_frac >= 0.0 && s.mem_frac <= 1.0
+        assert s.mem_total_gb > 0.0
+        assert s.uptime_s > 0u64
+        assert s.battery >= 0.0 && s.battery <= 1.0
+        // Second sample produces a CPU delta.
+        let s2 = m.sample()
+        assert s2.cpu >= 0.0 && s2.cpu <= 100.0
+    }
+}
+
+@tag("native") test "query_fullscreen returns a boolean without trapping" {
+    provide { WinSys } {
+        let r = query_fullscreen()
+        assert r || !r
+    }
+}

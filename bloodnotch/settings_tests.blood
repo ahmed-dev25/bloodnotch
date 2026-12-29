@@ -1,0 +1,50 @@
+namespace bloodnotch
+
+// Unit tests for settings serialization and parsing (no file IO).
+
+test "settings defaults and serializer round-trip" {
+    let d = Settings {}
+    assert d.theme == 0u8 && d.drips && d.shelf && d.chime && d.agenda && !d.autostart
+    assert !d.is_classic()
+    assert theme_name(0u8) == "Blood" && theme_name(1u8) == "Classic"
+    let txt = serialize_settings(d)
+    assert txt.contains("\"theme\": \"blood\"")
+    assert txt.contains("\"drips\": true")
+    assert txt.contains("\"shelf\": true")
+    assert txt.contains("\"chime\": true")
+    assert txt.contains("\"agenda\": true")
+    assert txt.contains("\"autostart\": false")
+    let d2 = parse_settings(txt)
+    assert d2 == d
+    let c = Settings { theme: 1u8, drips: false, shelf: false, chime: false, agenda: false, autostart: true }
+    assert c.is_classic()
+    let c2 = parse_settings(serialize_settings(c))
+    assert c2 == c
+    let mixed = Settings { theme: 0u8, drips: true, shelf: false, chime: true, agenda: false, autostart: true }
+    assert parse_settings(serialize_settings(mixed)) == mixed
+}
+
+test "settings parser tolerates compact, reordered and hand-edited JSON" {
+    let a = parse_settings("{\"drips\":false,\"theme\":\"classic\",\"shelf\":false}")
+    assert a.theme == 1u8 && !a.drips && !a.shelf
+    // New keys default on/off when absent from older files.
+    assert a.chime && a.agenda && !a.autostart
+    // Unknown fields and missing keys fall back to defaults.
+    let b = parse_settings("{\"future\": 42, \"drips\": false}")
+    assert b.theme == 0u8 && !b.drips && b.shelf && b.chime && b.agenda && !b.autostart
+    // Empty / garbage input keeps defaults.
+    assert parse_settings("") == Settings {}
+    assert parse_settings("not json at all") == Settings {}
+    // Numeric and spaced boolean forms.
+    let c = parse_settings("{ \"theme\" : \"1\" , \"drips\" : 1 , \"shelf\" : 0 }")
+    assert c.theme == 1u8 && c.drips && !c.shelf
+    // A non-true value is false for booleans.
+    let e = parse_settings("{\"drips\": \"yes\"}")
+    assert !e.drips
+    // Agenda / autostart / chime keys parse in compact hand-edited form.
+    let f = parse_settings("{\"chime\":false,\"agenda\":0,\"autostart\":true}")
+    assert !f.chime && !f.agenda && f.autostart && f.drips && f.shelf
+    // A key whose name is a suffix of another (\"agenda\" vs \"agenda_note\") is matched by its quotes.
+    let g = parse_settings("{\"agenda_note\":\"x\",\"agenda\":false}")
+    assert !g.agenda
+}

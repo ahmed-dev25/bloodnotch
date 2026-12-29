@@ -1,0 +1,36 @@
+# Build outputs and packaged artifacts
+dist/
+*.pdb
+*.ilk
+*.obj
+*.o
+*.exp
+*.lib
+
+# Local toolchains / caches
+.tools/
+.blood-cache/
+package.lock.local
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Internal planning / design / release docs stay local (not published)
+/docs/DESIGN.md
+/docs/PLAN.md
+/docs/RELEASE.md
+
+# Local runtime state (settings live in %LOCALAPPDATA%\Bloodnotch, never here)
+/settings.json
+/state.json
+*.log
+*.tmp
+*.tmp.*
+
+# Editors / OS scratch
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store

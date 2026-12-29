@@ -1,0 +1,499 @@
+namespace bloodnotch
+
+// Unit tests for the pure model: spring, geometry, pages, hit testing, timer, drips and shelf.
+
+test "spring opens with a small overshoot and closes without bounce" {
+    let s = Spring {}
+    s.set_target(1.0)
+    let peak = 0.0
+    let frames = 0u64
+    while frames < 120u64 {
+        s.step(0.016, SPRING_OPEN_K, SPRING_OPEN_C)
+        if s.pos > peak { peak = s.pos }
+        frames += 1u64
+    }
+    assert s.at_rest()
+    assert s.pos == 1.0
+    assert peak > 1.0 && peak < 1.04
+    // Opening moves promptly.
+    let s2 = Spring {}
+    s2.set_target(1.0)
+    let k = 0u64
+    while k < 4u64 { s2.step(0.016, SPRING_OPEN_K, SPRING_OPEN_C); k += 1u64 }
+    assert s2.pos > 0.05
+    // Closing is critically damped: no overshoot below zero and settles at zero.
+    s.set_target(0.0)
+    let lowest = 1.0
+    let c = 0u64
+    while c < 120u64 {
+        s.step(0.016, SPRING_CLOSE_K, SPRING_CLOSE_C)
+        if s.pos < lowest { lowest = s.pos }
+        c += 1u64
+    }
+    assert s.at_rest() && s.pos == 0.0
+    assert lowest >= 0.0
+}
+
+test "spring stays stable for long frame gaps and zero dt" {
+    let s = Spring {}
+    s.set_target(1.0)
+    let i = 0u64
+    while i < 30u64 { s.step(1.0, SPRING_OPEN_K, SPRING_OPEN_C); i += 1u64 }
+    assert s.pos > 0.99 && s.pos < 1.02
+    let p0 = s.pos
+    s.step(0.0, SPRING_OPEN_K, SPRING_OPEN_C)
+    assert s.pos == p0
+}
+
+test "panel_geom at rest and in flight" {
+    let g0 = panel_geom(580.0, 0.0)
+    assert g0.panel_w == 196.0 && g0.panel_h == 30.0
+    assert g0.panel_x == 192.0 && g0.panel_y == 0.0
+    assert g0.radius == 11.0 && g0.margin == 0.0
+    assert g0.content_opacity == 0.0
+    let g1 = panel_geom(580.0, 1.0)
+    assert g1.panel_w == 520.0 && g1.panel_h == 176.0
+    assert g1.panel_x == 30.0 && g1.radius == 26.0 && g1.margin == 30.0
+    assert g1.content_opacity == 1.0
+    let gm = panel_geom(580.0, 0.8)
+    assert absf(gm.panel_w - 455.2) < 0.01
+    assert absf(gm.panel_h - 146.8) < 0.01
+    // Content stays hidden while the panel is narrower than the 472 pt control area, then fades
+    // in during the last ~4 % of expansion (no clipped controls).
+    assert gm.content_opacity == 0.0
+    assert panel_geom(580.0, 0.85).content_opacity == 0.0
+    let gr = panel_geom(580.0, 0.94)
+    assert gr.panel_w > 496.0 && gr.panel_w < 520.0
+    assert absf(gr.content_opacity - 0.7045) < 0.002
+    assert panel_geom(580.0, 0.985).content_opacity == 1.0
+    let go = panel_geom(580.0, 1.02)
+    assert go.panel_w > 520.0 && go.panel_w < 527.0
+    assert go.margin == 30.0
+    let gc = panel_geom(196.0, 0.0)
+    assert gc.panel_x == 0.0 && gc.panel_w == 196.0
+}
+
+test "compact activity fades out while opening" {
+    assert compact_opacity(0.0) == 1.0
+    assert compact_opacity(0.04) == 1.0
+    assert compact_opacity(0.32) == 0.0
+    assert compact_opacity(0.6) == 0.0
+    assert absf(compact_opacity(0.18) - 0.5) < 0.001
+}
+
+test "idle brand wordmark animation helpers stay bounded and deterministic" {
+    // Visible only in the collapsed notch with no compact activity.
+    assert idle_brand_visible(0.0, false)
+    assert idle_brand_visible(0.20, false)
+    assert !idle_brand_visible(0.32, false)
+    assert !idle_brand_visible(0.0, true)
+    assert !idle_brand_visible(1.0, false)
+    // Per-letter bob, shimmer and wave samples stay in range and are pure functions of time.
+    let t: f32 = 0.0
+    while t < 4.0 {
+        let i = 0u64
+        while i < 10u64 {
+            let bob = brand_bob(i, t)
+            assert bob >= 0.0 && bob <= 2.21
+            let sh = brand_shimmer(i, t)
+            assert sh >= 0.0 && sh <= 1.0
+            assert brand_bob(i, t) == bob && brand_shimmer(i, t) == sh
+            i += 1u64
+        }
+        let wy = brand_wave_y(50.0, t, 2.4, 30.0, 2.6, 1.5, 0.0)
+        assert wy >= 1.1 && wy <= 4.1
+        t += 0.37
+    }
+    // The shimmer is not constant: adjacent letters receive different phases.
+    assert brand_shimmer(0u64, 1.0) != brand_shimmer(3u64, 1.0)
+    assert brand_bob(0u64, 1.0) != brand_bob(3u64, 1.0)
+}
+
+test "page cycling covers the five tab pages and skips utility pages" {
+    assert TAB_COUNT == 5u64
+    assert Page.Media.index() == 0u64
+    assert Page.Timer.index() == 3u64
+    assert Page.Calendar.index() == 4u64
+    assert Page.Shelf.index() == 5u64
+    assert Page.Settings.index() == 6u64
+    assert page_from_index(0u64) == Page.Media
+    assert page_from_index(3u64) == Page.Timer
+    assert page_from_index(4u64) == Page.Calendar
+    assert page_from_index(5u64) == Page.Media
+    assert Page.Media.next() == Page.Clock
+    assert Page.Clock.next() == Page.System
+    assert Page.System.next() == Page.Timer
+    assert Page.Timer.next() == Page.Calendar
+    assert Page.Calendar.next() == Page.Media
+    assert Page.Media.prev() == Page.Calendar
+    assert Page.Timer.prev() == Page.System
+    assert Page.Settings.next() == Page.Media
+    assert Page.Settings.prev() == Page.Calendar
+    assert Page.Shelf.next() == Page.Media
+    assert Page.Timer.label() == "Timer"
+    assert Page.Settings.label() == "Settings"
+    assert tab_count() == 5u64
+}
+
+test "tab bar geometry lines up with hit testing" {
+    assert tab_rect(0u64) == ui.Rect.new(56.0, 136.0, 70.0, 30.0)
+    assert tab_rect(1u64) == ui.Rect.new(130.0, 136.0, 64.0, 30.0)
+    assert tab_rect(2u64) == ui.Rect.new(198.0, 136.0, 76.0, 30.0)
+    assert tab_rect(3u64) == ui.Rect.new(278.0, 136.0, 68.0, 30.0)
+    assert tab_rect(4u64) == ui.Rect.new(350.0, 136.0, 84.0, 30.0)
+    assert tab_rect(4u64).x + tab_rect(4u64).w == tabs_end()
+    assert tabs_end() == 434.0
+    assert brand_rect() == ui.Rect.new(24.0, 136.0, 24.0, 30.0)
+    assert shelf_rect() == ui.Rect.new(440.0, 136.0, 24.0, 30.0)
+    assert pin_rect() == ui.Rect.new(468.0, 136.0, 24.0, 30.0)
+    let i = 0u64
+    while i < TAB_COUNT {
+        let r = tab_rect(i)
+        assert hit_test(r.x + r.w * 0.5, r.y + r.h * 0.5, Page.Media, 0u64) == Hit.Tab(i)
+        i += 1u64
+    }
+    // Gap between the first two pills is inert.
+    assert hit_test(128.0, 150.0, Page.Media, 0u64) == Hit.None
+    // Brand drop opens Settings; tray opens Shelf; pin toggles.
+    assert hit_test(36.0, 151.0, Page.Media, 0u64) == Hit.Settings
+    assert hit_test(452.0, 151.0, Page.Media, 0u64) == Hit.Shelf
+    assert hit_test(480.0, 151.0, Page.Media, 0u64) == Hit.Pin
+    assert hit_test(300.0, 150.0, Page.Calendar, 0u64) == Hit.Tab(3u64)
+}
+
+test "media and calendar hit regions match their rects" {
+    assert hit_test(149.0, 102.0, Page.Media, 0u64) == Hit.MediaPrev
+    assert hit_test(198.0, 102.0, Page.Media, 0u64) == Hit.MediaPlay
+    assert hit_test(247.0, 102.0, Page.Media, 0u64) == Hit.MediaNext
+    assert hit_test(150.0, 40.0, Page.Media, 0u64) == Hit.Body
+    assert hit_test(198.0, 40.0, Page.Clock, 0u64) == Hit.Body
+    assert hit_test(36.0, 24.0, Page.Calendar, 0u64) == Hit.CalPrev
+    assert hit_test(260.0, 24.0, Page.Calendar, 0u64) == Hit.CalNext
+    let c1 = cal_cell_rect(1u64)
+    assert c1 == ui.Rect.new(29.0 + 34.0, 52.0, 34.0, 13.0)
+    assert hit_test(c1.x + 5.0, c1.y + 5.0, Page.Calendar, 0u64) == Hit.CalDay(1u64)
+    let c41 = cal_cell_rect(41u64)
+    assert hit_test(c41.x + 5.0, c41.y + 5.0, Page.Calendar, 0u64) == Hit.CalDay(41u64)
+    assert hit_test(c1.x + 5.0, c1.y + 5.0, Page.Media, 0u64) != Hit.CalDay(1u64)
+    assert hit_test(-20.0, 50.0, Page.Media, 0u64) == Hit.None
+    assert hit_test(100.0, 180.0, Page.Media, 0u64) == Hit.None
+    assert !hit_is_control(Hit.None) && !hit_is_control(Hit.Body)
+    assert hit_is_control(Hit.MediaPlay) && hit_is_control(Hit.Tab(0u64)) && hit_is_control(Hit.SetTheme)
+}
+
+test "timer page hit regions" {
+    assert timer_mode_rect(0u64) == ui.Rect.new(24.0, 12.0, 56.0, 22.0)
+    assert timer_mode_rect(1u64) == ui.Rect.new(84.0, 12.0, 78.0, 22.0)
+    assert timer_toggle_rect() == ui.Rect.new(380.0, 46.0, 44.0, 44.0)
+    assert timer_reset_rect() == ui.Rect.new(432.0, 51.0, 34.0, 34.0)
+    assert hit_test(52.0, 23.0, Page.Timer, 0u64) == Hit.TimerMode(0u64)
+    assert hit_test(123.0, 23.0, Page.Timer, 0u64) == Hit.TimerMode(1u64)
+    assert hit_test(402.0, 68.0, Page.Timer, 0u64) == Hit.TimerToggle
+    assert hit_test(449.0, 68.0, Page.Timer, 0u64) == Hit.TimerReset
+    let i = 0u64
+    while i < 4u64 {
+        let r = timer_preset_rect(i)
+        assert r == ui.Rect.new(24.0 + i.to_f32() * 52.0, 108.0, 48.0, 20.0)
+        assert hit_test(r.x + 5.0, r.y + 5.0, Page.Timer, 0u64) == Hit.Preset(i)
+        i += 1u64
+    }
+    assert timer_preset_rect(3u64).x + 48.0 == 228.0
+    // Timer controls are inert on other pages.
+    assert hit_test(402.0, 68.0, Page.Media, 0u64) != Hit.TimerToggle
+}
+
+test "shelf and settings hit regions" {
+    // Empty shelf: card area falls through to the page body; Clear all is still the header button.
+    assert hit_test(99.0, 53.0, Page.Shelf, 0u64) == Hit.Body
+    assert hit_test(462.0, 20.0, Page.Shelf, 0u64) == Hit.ShelfClear
+    // Three items: cards 0..2 only.
+    assert shelf_card_rect(0u64) == ui.Rect.new(24.0, 32.0, 150.0, 42.0)
+    assert shelf_card_rect(1u64) == ui.Rect.new(182.0, 32.0, 150.0, 42.0)
+    assert shelf_card_rect(3u64) == ui.Rect.new(24.0, 80.0, 150.0, 42.0)
+    assert shelf_card_rect(5u64) == ui.Rect.new(340.0, 80.0, 150.0, 42.0)
+    assert hit_test(99.0, 53.0, Page.Shelf, 3u64) == Hit.ShelfOpen(0u64)
+    assert hit_test(159.0, 47.0, Page.Shelf, 3u64) == Hit.ShelfRemove(0u64)
+    assert hit_test(257.0, 53.0, Page.Shelf, 3u64) == Hit.ShelfOpen(1u64)
+    assert hit_test(415.0, 101.0, Page.Shelf, 3u64) == Hit.Body
+    assert hit_test(415.0, 101.0, Page.Shelf, 6u64) == Hit.ShelfOpen(5u64)
+    // Settings cards: 2 columns x 3 rows inside the page (panel-local y 34..130).
+    assert settings_row_rect(0u64) == ui.Rect.new(24.0, 34.0, 232.0, 30.0)
+    assert settings_row_rect(1u64) == ui.Rect.new(264.0, 34.0, 232.0, 30.0)
+    assert settings_row_rect(2u64) == ui.Rect.new(24.0, 67.0, 232.0, 30.0)
+    assert settings_row_rect(3u64) == ui.Rect.new(264.0, 67.0, 232.0, 30.0)
+    assert settings_row_rect(4u64) == ui.Rect.new(24.0, 100.0, 232.0, 30.0)
+    assert settings_row_rect(5u64) == ui.Rect.new(264.0, 100.0, 232.0, 30.0)
+    // No overlap, inside the content column, and ending at the page bottom (12 + 118).
+    let si = 0u64
+    while si < 6u64 {
+        let r = settings_row_rect(si)
+        assert r.x >= 24.0 && r.x + r.w <= 496.0
+        assert r.y >= 28.0 && r.y + r.h <= PAGE_Y + PAGE_H
+        let sj = si + 1u64
+        while sj < 6u64 {
+            let b = settings_row_rect(sj)
+            let overlap = !(r.x + r.w <= b.x || b.x + b.w <= r.x || r.y + r.h <= b.y || b.y + b.h <= r.y)
+            assert !overlap
+            sj += 1u64
+        }
+        si += 1u64
+    }
+    assert hit_test(140.0, 49.0, Page.Settings, 0u64) == Hit.SetTheme
+    assert hit_test(380.0, 49.0, Page.Settings, 0u64) == Hit.SetChime
+    assert hit_test(140.0, 82.0, Page.Settings, 0u64) == Hit.SetDrips
+    assert hit_test(380.0, 82.0, Page.Settings, 0u64) == Hit.SetShelf
+    assert hit_test(140.0, 115.0, Page.Settings, 0u64) == Hit.SetAgenda
+    assert hit_test(380.0, 115.0, Page.Settings, 0u64) == Hit.SetAutostart
+    assert hit_test(258.0, 49.0, Page.Settings, 0u64) == Hit.Body
+    assert hit_test(140.0, 66.0, Page.Settings, 0u64) == Hit.Body
+    assert settings_quit_rect() == ui.Rect.new(452.0, 12.0, 44.0, 16.0)
+    assert hit_test(474.0, 20.0, Page.Settings, 0u64) == Hit.Quit
+    assert hit_test(200.0, 36.0, Page.Settings, 0u64) == Hit.SetTheme
+    assert hit_test(452.0, 36.0, Page.Settings, 0u64) == Hit.SetChime
+    assert hit_test(260.0, 36.0, Page.Settings, 0u64) == Hit.Body
+    assert hit_test(474.0, 20.0, Page.Media, 0u64) == Hit.Body
+    assert hit_test(30.0, 29.0, Page.Settings, 0u64) == Hit.Body
+    // Brand / shelf / pin remain clickable from every page.
+    assert hit_test(36.0, 151.0, Page.Settings, 0u64) == Hit.Settings
+    assert hit_test(452.0, 151.0, Page.Settings, 0u64) == Hit.Shelf
+}
+
+test "compact live activity precedence and battery trigger" {
+    // Battery is a compact activity only when charging below full or low (<= 20 %) on battery.
+    assert battery_compact(true, true, 0.82)
+    assert battery_compact(true, true, 0.10)
+    assert !battery_compact(true, true, 0.99)
+    assert battery_compact(true, false, 0.20)
+    assert battery_compact(true, false, 0.05)
+    assert !battery_compact(true, false, 0.55)
+    assert !battery_compact(false, true, 0.10)
+    assert !battery_compact(false, false, 0.05)
+    // Precedence: timer > reminder > media > battery > brand wordmark.
+    assert compact_kind(true, true, true, true) == COMPACT_TIMER
+    assert compact_kind(false, true, true, true) == COMPACT_REMINDER
+    assert compact_kind(false, true, false, true) == COMPACT_MEDIA
+    assert compact_kind(false, false, false, true) == COMPACT_BATTERY
+    assert compact_kind(false, false, false, false) == COMPACT_BRAND
+    // The wordmark yields to every compact activity.
+    assert idle_brand_visible(0.0, compact_kind(false, false, false, false) != COMPACT_BRAND)
+    assert !idle_brand_visible(0.0, compact_kind(false, false, false, true) != COMPACT_BRAND)
+}
+
+test "stat cards are evenly spaced across the content column" {
+    assert stat_card_rect(0u64) == ui.Rect.new(24.0, 12.0, 112.0, 118.0)
+    assert stat_card_rect(1u64) == ui.Rect.new(144.0, 12.0, 112.0, 118.0)
+    assert stat_card_rect(3u64) == ui.Rect.new(384.0, 12.0, 112.0, 118.0)
+    let last = stat_card_rect(3u64)
+    assert last.x + last.w == 496.0
+}
+
+test "blood drip bursts are deterministic and well-formed" {
+    assert drip_duration_ms(DRIP_NONE) == 0u64
+    assert drip_duration_ms(DRIP_OPEN) == 1350u64
+    assert drip_duration_ms(DRIP_PAGE) == 900u64
+    assert drip_count(DRIP_OPEN) == 7u64 && drip_count(DRIP_PAGE) == 4u64 && drip_count(DRIP_NONE) == 0u64
+    assert drip_fall(DRIP_OPEN) == DRIP_FALL_OPEN && drip_fall(DRIP_PAGE) == DRIP_FALL_PAGE
+    let h = 0u64
+    while h < 50u64 {
+        let v = hash01(h)
+        assert v >= 0.0 && v < 1.0
+        h += 1u64
+    }
+    let kinds: [u8; 2] = [DRIP_OPEN, DRIP_PAGE]
+    let ki = 0u64
+    while ki < 2u64 {
+        let kind = kinds[ki]
+        let i = 0u64
+        while i < drip_count(kind) {
+            let s = drip_spec(kind, i)
+            let s2 = drip_spec(kind, i)
+            assert s == s2
+            assert s.fx >= 0.06 && s.fx <= 0.94
+            assert s.radius >= 2.0 && s.radius <= 4.8
+            assert s.vy0 >= 18.0 && s.vy0 <= 54.0
+            if kind == DRIP_OPEN {
+                assert s.delay_s >= 0.03 && s.delay_s <= 0.39
+            } else {
+                assert s.delay_s >= 0.01 && s.delay_s <= 0.16
+            }
+            i += 1u64
+        }
+        ki += 1u64
+    }
+    // Drops differ across their indices.
+    assert drip_spec(DRIP_OPEN, 0u64).fx != drip_spec(DRIP_OPEN, 1u64).fx
+}
+
+test "drip physics: hang at the lip, then fall under gravity" {
+    let s = DripSpec { fx: 0.5, radius: 3.0, delay_s: 0.2, vy0: 30.0 }
+    assert drip_y(s, 0.0, 173.0) == 173.0
+    assert drip_y(s, 0.2, 173.0) == 173.0
+    assert drip_vy(s, 0.1) == 0.0
+    // 0.1 s after release: 30*0.1 + 0.5*1150*0.01 = 3 + 5.75 = 8.75 px below the lip.
+    let y1 = drip_y(s, 0.3, 173.0)
+    assert absf(y1 - 181.75) < 0.001
+    // Faster and further a moment later.
+    let y2 = drip_y(s, 0.5, 173.0)
+    assert y2 > y1
+    assert drip_vy(s, 0.5) > drip_vy(s, 0.3)
+    // Tail length grows with velocity and caps at 46.
+    assert drip_tail_len(0.0) == 5.0
+    assert drip_tail_len(100.0) > drip_tail_len(50.0)
+    assert drip_tail_len(5000.0) == 46.0
+    // Burst lifetime.
+    assert !drip_active(DRIP_NONE, 100u64, 200u64)
+    assert !drip_active(DRIP_OPEN, 0u64, 200u64)
+    assert !drip_active(DRIP_OPEN, 500u64, 400u64)
+    assert drip_active(DRIP_OPEN, 500u64, 500u64)
+    assert drip_active(DRIP_OPEN, 500u64, 1849u64)
+    assert !drip_active(DRIP_OPEN, 500u64, 1850u64)
+    assert drip_active(DRIP_PAGE, 500u64, 1399u64)
+    assert !drip_active(DRIP_PAGE, 500u64, 1400u64)
+}
+
+test "timer countdown: start, pause, resume, finish, restart, reset" {
+    let t = TimerState {}
+    assert t.duration_ms == 1500000u64 && t.remaining_ms == 1500000u64
+    assert fmt_mmss(timer_display_ms(t, 1000u64)) == "25:00"
+    assert timer_progress(t, 1000u64) == 0.0
+    assert !timer_active(t)
+    // Start at t=1000.
+    timer_toggle(mut t, 1000u64)
+    assert t.running && !t.done && t.end_ms == 1501000u64
+    assert timer_active(t)
+    assert timer_display_ms(t, 1000u64) == 1500000u64
+    assert timer_display_ms(t, 61000u64) == 1440000u64
+    assert fmt_mmss(timer_display_ms(t, 61000u64)) == "24:00"
+    assert absf(timer_progress(t, 61000u64) - 0.04) < 0.0001
+    // Pause at t=61000 keeps the remaining time.
+    timer_toggle(mut t, 61000u64)
+    assert !t.running && t.remaining_ms == 1440000u64
+    assert timer_display_ms(t, 200000u64) == 1440000u64
+    // Resume at t=70000.
+    timer_toggle(mut t, 70000u64)
+    assert t.running && t.end_ms == 1510000u64
+    assert timer_display_ms(t, 1510000u64) == 0u64
+    // Completion fires exactly once.
+    assert !timer_tick(mut t, 1509999u64)
+    assert t.running
+    assert timer_tick(mut t, 1510000u64)
+    assert t.done && !t.running && t.remaining_ms == 0u64
+    assert !timer_tick(mut t, 1510001u64)
+    assert timer_active(t)
+    assert timer_progress(t, 1510000u64) == 1.0
+    // Toggling after completion restarts the full countdown.
+    timer_toggle(mut t, 1520000u64)
+    assert t.running && !t.done && t.end_ms == 3020000u64
+    // Reset returns to idle at the full duration.
+    timer_toggle(mut t, 1520000u64) // pause
+    timer_reset(mut t)
+    assert !t.running && !t.done && t.remaining_ms == 1500000u64 && t.end_ms == 0u64
+    assert !timer_active(t)
+}
+
+test "timer presets and mode switching" {
+    assert preset_ms(0u64) == 60000u64 && preset_ms(1u64) == 300000u64
+    assert preset_ms(2u64) == 600000u64 && preset_ms(3u64) == 1500000u64
+    assert preset_ms(4u64) == 60000u64
+    assert preset_label(0u64) == "1m" && preset_label(1u64) == "5m"
+    assert preset_label(2u64) == "10m" && preset_label(3u64) == "25m"
+    let t = TimerState {}
+    timer_set_duration(mut t, 300000u64)
+    assert t.duration_ms == 300000u64 && t.remaining_ms == 300000u64
+    assert fmt_mmss(timer_display_ms(t, 0u64)) == "05:00"
+    // Running timers ignore preset changes.
+    timer_toggle(mut t, 1000u64)
+    timer_set_duration(mut t, 60000u64)
+    assert t.duration_ms == 300000u64
+    // Switching mode stops and resets the engine.
+    timer_set_mode(mut t, TIMER_MODE_STOPWATCH, 5000u64)
+    assert t.mode == TIMER_MODE_STOPWATCH && !t.running && t.accum_ms == 0u64
+    assert t.mode != TIMER_MODE_COUNTDOWN
+    assert timer_display_ms(t, 99999u64) == 0u64
+    // Switching back keeps the countdown duration (the attempted 1m change was ignored).
+    timer_set_mode(mut t, TIMER_MODE_COUNTDOWN, 5000u64)
+    assert t.duration_ms == 300000u64 && t.remaining_ms == 300000u64
+    assert fmt_mmss(timer_display_ms(t, 5000u64)) == "05:00"
+    // Setting the same mode is a no-op.
+    timer_toggle(mut t, 5000u64)
+    timer_set_mode(mut t, TIMER_MODE_COUNTDOWN, 6000u64)
+    assert t.running
+}
+
+test "stopwatch counts up, accumulates on pause and formats tenths" {
+    let t = TimerState { mode: TIMER_MODE_STOPWATCH, duration_ms: 300000u64, remaining_ms: 300000u64 }
+    timer_toggle(mut t, 1000u64)
+    assert t.running && t.end_ms == 1000u64 && t.accum_ms == 0u64
+    assert timer_display_ms(t, 12500u64) == 11500u64
+    assert fmt_mmss(timer_display_ms(t, 12500u64)) == "00:11"
+    assert stopwatch_tenths(11500u64) == "5"
+    assert stopwatch_tenths(1250u64) == "2"
+    assert absf(timer_progress(t, 12500u64) - (11500.0 / 60000.0)) < 0.0001
+    // Pause accumulates.
+    timer_toggle(mut t, 12500u64)
+    assert !t.running && t.accum_ms == 11500u64
+    assert timer_display_ms(t, 99999u64) == 11500u64
+    // Resume continues from the accumulator.
+    timer_toggle(mut t, 20000u64)
+    assert t.running && t.end_ms == 20000u64
+    assert timer_display_ms(t, 20300u64) == 11800u64
+    assert !timer_tick(mut t, 999999u64)
+    // Reset clears.
+    timer_reset(mut t)
+    assert !t.running && t.accum_ms == 0u64
+    assert timer_display_ms(t, 50000u64) == 0u64
+    // Formatting edge cases.
+    assert fmt_mmss(0u64) == "00:00"
+    assert fmt_mmss(59000u64) == "00:59"
+    assert fmt_mmss(60000u64) == "01:00"
+    assert fmt_mmss(5400000u64) == "90:00"
+}
+
+test "shelf display names and truncation" {
+    assert file_display_name("C:\\Users\\demo\\Documents\\plan.pdf") == "plan.pdf"
+    assert file_display_name("C:/Users/demo/photo.png") == "photo.png"
+    assert file_display_name("plain.txt") == "plain.txt"
+    assert file_display_name("") == ""
+    assert file_display_name("C:\\folder\\") == "C:\\folder\\"
+    assert truncate_name("short.txt", 12u64) == "short.txt"
+    assert truncate_name("a-very-long-file-name-here.pdf", 12u64) == "a-very-lo..."
+    assert truncate_name("exactly10!", 10u64) == "exactly10!"
+    // Multi-byte UTF-8 is never split.
+    let name = "éééééééé"
+    assert name.len() == 16u64
+    let tr = truncate_name(name, 8u64)
+    assert tr.len() <= 8u64
+    assert tr.ends_with("...")
+    // The visible prefix is two whole 'é' characters (4 bytes) plus "...".
+    assert tr.len() == 7u64
+}
+
+test "wants_big_window, page animation and scalar helpers" {
+    assert wants_big_window(1.0, 0.0)
+    assert wants_big_window(0.0, 0.05)
+    assert !wants_big_window(0.0, 0.01)
+    assert !wants_big_window(0.0, 0.0)
+    let a = PageAnim {}
+    assert a.t == 1.0
+    a.start()
+    assert a.t == 0.0
+    a.step(0.095)
+    assert absf(a.t - 0.5) < 0.0001
+    a.step(0.2)
+    assert a.t == 1.0
+    a.step(0.2)
+    assert a.t == 1.0
+    a.start()
+    a.step(5.0)
+    assert a.t == 1.0
+    assert clampf(-2.0, 0.0, 1.0) == 0.0
+    assert clampf(2.0, 0.0, 1.0) == 1.0
+    assert clampf(0.5, 0.0, 1.0) == 0.5
+    assert smoothstep(0.0, 1.0, 0.5) == 0.5
+    assert smoothstep(0.0, 1.0, -1.0) == 0.0
+    assert smoothstep(0.0, 1.0, 2.0) == 1.0
+    assert lerpf(10.0, 20.0, 0.25) == 12.5
+    assert minf(3.0, 5.0) == 3.0
+    assert maxf(3.0, 5.0) == 5.0
+    assert absf(-4.5) == 4.5
+}

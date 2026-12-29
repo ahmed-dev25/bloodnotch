@@ -1,0 +1,155 @@
+namespace bloodnotch
+
+// Unit tests for pure civil-date, clock and calendar math.
+
+test "days_from_civil and civil_from_days round-trip across known epochs" {
+    assert days_from_civil(1970i64, 1i64, 1i64) == 0i64
+    assert days_from_civil(1970i64, 1i64, 2i64) == 1i64
+    assert days_from_civil(1969i64, 12i64, 31i64) == -1i64
+    let d0 = civil_from_days(0i64)
+    assert d0.y == 1970i64 && d0.m == 1i64 && d0.d == 1i64
+    let d1 = civil_from_days(-1i64)
+    assert d1.y == 1969i64 && d1.m == 12i64 && d1.d == 31i64
+    let d2 = civil_from_days(days_from_civil(2000i64, 2i64, 29i64))
+    assert d2.y == 2000i64 && d2.m == 2i64 && d2.d == 29i64
+    let days = -20000i64
+    while days < 40000i64 {
+        let dt = civil_from_days(days)
+        assert days_from_civil(dt.y, dt.m, dt.d) == days
+        days += 389i64
+    }
+}
+
+test "leap years, month lengths and year lengths" {
+    assert is_leap(2000i64) && !is_leap(1900i64) && is_leap(2024i64) && !is_leap(2026i64)
+    assert days_in_month(2024i64, 2i64) == 29i64
+    assert days_in_month(2026i64, 2i64) == 28i64
+    assert days_in_month(2026i64, 12i64) == 31i64
+    assert days_in_month(2026i64, 4i64) == 30i64
+    assert days_in_month(2026i64, 11i64) == 30i64
+    assert days_in_year(2024i64) == 366i64
+    assert days_in_year(2026i64) == 365i64
+}
+
+test "weekdays are Monday-first" {
+    // 1970-01-01 was a Thursday.
+    assert wday_monday(0i64) == 3i64
+    assert weekday_name(0i64) == "Monday"
+    assert weekday_name(6i64) == "Sunday"
+    assert weekday_name(7i64) == "Monday"
+    assert weekday_initial(0i64) == "M"
+    // 2026-12-29 is a Tuesday.
+    let days = days_from_civil(2026i64, 12i64, 29i64)
+    assert wday_monday(days) == 1i64
+    assert weekday_name(wday_monday(days)) == "Tuesday"
+}
+
+test "local_from_secs splits wall time into display parts" {
+    let base = days_from_civil(2026i64, 12i64, 29i64) * 86400i64
+    let lt = local_from_secs(base + 14i64 * 3600i64 + 7i64 * 60i64 + 32i64)
+    assert lt.y == 2026i64 && lt.mo == 12i64 && lt.d == 29i64
+    assert lt.h == 14i64 && lt.mi == 7i64 && lt.s == 32i64
+    assert lt.wday == 1i64
+    assert hhmm(lt) == "14:07"
+    assert ss(lt) == "32"
+    assert date_dmy(2026i64, 12i64, 29i64) == "29 December 2026"
+    assert date_long(lt) == "Tuesday · 29 December 2026"
+    assert pct_str(day_progress(lt)) == "59%"
+    // Negative epoch: one second before 1970.
+    let pre = local_from_secs(-1i64)
+    assert pre.y == 1969i64 && pre.mo == 12i64 && pre.d == 31i64
+    assert pre.h == 23i64 && pre.mi == 59i64 && pre.s == 59i64
+    assert pre.wday == 2i64
+}
+
+test "iso_week handles year boundaries and 53-week years" {
+    assert iso_week(2021i64, 1i64, 1i64) == (2020i64, 53i64)
+    assert iso_week(2020i64, 12i64, 31i64) == (2020i64, 53i64)
+    assert iso_week(2021i64, 1i64, 4i64) == (2021i64, 1i64)
+    assert iso_week(2024i64, 12i64, 30i64) == (2025i64, 1i64)
+    assert iso_week(2026i64, 12i64, 29i64) == (2026i64, 53i64)
+    assert iso_week(2027i64, 1i64, 1i64) == (2026i64, 53i64)
+    assert iso_week(2026i64, 1i64, 1i64) == (2026i64, 1i64)
+}
+
+test "day_of_year counts from 1" {
+    assert day_of_year(2026i64, 1i64, 1i64) == 1i64
+    assert day_of_year(2026i64, 12i64, 31i64) == 365i64
+    assert day_of_year(2024i64, 3i64, 1i64) == 61i64
+    assert day_of_year(2026i64, 12i64, 29i64) == 363i64
+}
+
+test "shift_month crosses year boundaries" {
+    assert shift_month(2026i64, 12i64, 1i64) == (2027i64, 1i64)
+    assert shift_month(2026i64, 1i64, -1i64) == (2025i64, 12i64)
+    assert shift_month(2026i64, 12i64, 13i64) == (2028i64, 1i64)
+    assert shift_month(2026i64, 3i64, -14i64) == (2025i64, 1i64)
+    assert shift_month(2026i64, 6i64, 0i64) == (2026i64, 6i64)
+}
+
+test "calendar_grid builds Monday-first six-week months" {
+    let dec = calendar_grid(2026i64, 12i64)
+    assert dec.cells.len() == 42u64
+    // 2026-12-01 is a Tuesday, so the grid starts on Monday 2026-11-30.
+    assert dec.cells[0u64].y == 2026i64 && dec.cells[0u64].m == 11i64 && dec.cells[0u64].d == 30i64
+    assert !dec.cells[0u64].in_month
+    assert dec.cells[1u64].y == 2026i64 && dec.cells[1u64].m == 12i64 && dec.cells[1u64].d == 1i64
+    assert dec.cells[1u64].in_month
+    assert dec.cells[31u64].d == 31i64 && dec.cells[31u64].in_month
+    assert dec.cells[32u64].y == 2027i64 && dec.cells[32u64].m == 1i64 && dec.cells[32u64].d == 1i64
+    assert !dec.cells[32u64].in_month
+    let mut_count = 0u64
+    let mut_i = 0u64
+    while mut_i < 42u64 {
+        if dec.cells[mut_i].in_month { mut_count += 1u64 }
+        mut_i += 1u64
+    }
+    assert mut_count == 31u64
+    // Leap February 2024: 2024-02-01 is a Thursday (3 leading days from January).
+    let feb = calendar_grid(2024i64, 2i64)
+    assert feb.cells[3u64].y == 2024i64 && feb.cells[3u64].m == 2i64 && feb.cells[3u64].d == 1i64
+    assert feb.cells[31u64].d == 29i64 && feb.cells[31u64].in_month
+    assert feb.cells[32u64].m == 3i64 && feb.cells[32u64].d == 1i64
+    // Consecutive absolute day numbers.
+    let k = 1u64
+    while k < 42u64 {
+        assert dec.cells[k].abs == dec.cells[k - 1u64].abs + 1i64
+        k += 1u64
+    }
+}
+
+test "title and duration formatting" {
+    assert month_title(2026i64, 12i64) == "December 2026"
+    assert month_name(2i64) == "February"
+    assert month_name(13i64) == ""
+    assert uptime_str(0u64) == "0s"
+    assert uptime_str(59u64) == "59s"
+    assert uptime_str(60u64) == "1m"
+    assert uptime_str(3599u64) == "59m"
+    assert uptime_str(3600u64) == "1h 00m"
+    assert uptime_str(12240u64) == "3h 24m"
+    assert uptime_str(97200u64) == "1d 3h"
+    assert uptime_str(2u64 * 86400u64 + 5u64 * 3600u64) == "2d 5h"
+}
+
+test "percent, decimal and GiB formatting" {
+    assert pct_str(0.0) == "0%"
+    assert pct_str(0.826) == "83%"
+    assert pct_str(1.0) == "100%"
+    assert pct_str(1.5) == "100%"
+    assert pct_str(-0.4) == "0%"
+    assert one_decimal(12.34) == "12.3"
+    assert one_decimal(0.0) == "0.0"
+    assert one_decimal(-3.0) == "0.0"
+    assert gib_str(8u64 * 1073741824u64) == "8.0"
+    assert gib_str(7969177600u64) == "7.4"
+}
+
+test "pad2 and floor division helpers" {
+    assert pad2(0i64) == "00"
+    assert pad2(7i64) == "07"
+    assert pad2(42i64) == "42"
+    assert floor_div(-1i64, 86400i64) == -1i64
+    assert floor_mod(-1i64, 86400i64) == 86399i64
+    assert floor_div(7i64, 7i64) == 1i64
+}

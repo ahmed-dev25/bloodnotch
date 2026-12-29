@@ -1,0 +1,2150 @@
+namespace bloodnotch
+
+// Bloodnotch runtime: window loop, pointer/drop handling, spring animation, timer, file shelf,
+// blood-drip bursts, View scene and the headless snapshot renderer.
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Noop
+}
+
+pub const HOTKEY_TOGGLE: i32 = 1i32
+pub const HOTKEY_QUIT: i32 = 2i32
+pub const HOTKEY_TIMER: i32 = 3i32
+pub const VK_N: u32 = 0x4Eu32
+pub const VK_Q: u32 = 0x51u32
+pub const VK_T: u32 = 0x54u32
+
+pub const PREVIEW_W: f32 = 760.0
+pub const PREVIEW_H: f32 = 320.0
+pub const PREVIEW_DRIP_H: f32 = 470.0
+
+// ---- Gui state ----------------------------------------------------------------------------
+
+pub struct Gui {
+    // Native window.
+    pub hwnd: u64 = 0u64
+    pub frame_w: f32 = COLLAPSED_W
+    pub frame_h: f32 = COLLAPSED_H
+    pub win_big: bool = false
+    pub disp_x: f32 = 0.0
+    pub disp_y: f32 = 0.0
+    pub disp_w: f32 = 1280.0
+    pub disp_h: f32 = 720.0
+
+    // Settings (persisted to %LOCALAPPDATA%\Bloodnotch\settings.json).
+    pub theme: u8 = 0u8
+    pub drips: bool = true
+    pub shelf: bool = true
+    pub shelf_on: bool = true
+    pub chime: bool = true
+    pub agenda_on: bool = true
+    pub autostart: bool = false
+    pub autostart_dirty: bool = false
+    pub settings_dirty: bool = false
+
+    // Panel state and animation.
+    pub pinned: bool = false
+    pub hover: bool = false
+    pub hover_ready: bool = false
+    pub hover_at_ms: u64 = 0u64
+    pub leave_at_ms: u64 = 0u64
+    pub spring: Spring = Spring {}
+    pub page: Page = Page.Media
+    pub page_anim: PageAnim = PageAnim {}
+    pub page_dir: i32 = 1i32
+    pub playing: bool = false
+    pub press: Hit = Hit.None
+    pub hover_hit: Hit = Hit.None
+    pub ptr_x: f32 = 0.0
+    pub ptr_y: f32 = 0.0
+    pub mouse_down: bool = false
+    pub tab_from_x: f32 = TAB_X0
+    pub tab_to_x: f32 = TAB_X0
+    pub tab_anim_t: f32 = 1.0
+
+    // Blood drips.
+    pub drip_kind: u8 = 0u8
+    pub drip_start_ms: u64 = 0u64
+
+    // Timer / stopwatch live activity.
+    pub timer: TimerState = TimerState {}
+    // Pending alert sound (timer finished or an agenda reminder fired).
+    pub chime_pending: bool = false
+
+    // Agenda / reminders (agenda.txt in the data folder).
+    pub agenda: Vec<AgendaItem> = []
+    pub agenda_raw: str = ""
+    pub agenda_days: i64 = -1i64
+    pub last_agenda_ms: u64 = 0u64
+    pub reminder_text: str = ""
+    pub reminder_until_ms: u64 = 0u64
+
+    // Calendar.
+    pub cal_y: i64 = 2026i64
+    pub cal_m: i64 = 1i64
+    pub cal_sel: i64 = 0i64
+    pub cal_init: bool = false
+
+    // Clock.
+    pub offset_s: i64 = 0i64
+    pub secs: i64 = 0i64
+    pub lt: LocalTime = LocalTime { y: 1970i64, mo: 1i64, d: 1i64, h: 0i64, mi: 0i64, s: 0i64, wday: 3i64, days: 0i64 }
+    pub have_time: bool = false
+
+    // System stats.
+    pub monitor: SysMonitor = SysMonitor {}
+    pub stats: SysSnapshot = SysSnapshot {}
+    pub cpu_disp: f32 = 0.0
+    pub mem_disp: f32 = 0.0
+    pub bat_disp: f32 = 0.0
+    pub stats_fresh: bool = false
+
+    // Dropped-file shelf (paths in drop order).
+    pub shelf_items: Vec<str> = []
+    pub open_index: i64 = -1i64
+
+    // Runtime.
+    pub now_ms: u64 = 0u64
+    pub send_vk: u16 = 0u16
+    pub quit: bool = false
+    pub preview_bg: bool = false
+    pub hide_fullscreen: bool = true
+    pub hidden_fs: bool = false
+    pub last_stat_ms: u64 = 0u64
+    pub last_fs_ms: u64 = 0u64
+    pub last_disp_ms: u64 = 0u64
+    pub last_clk_ms: u64 = 0u64
+    pub last_wheel_ms: u64 = 0u64
+    pub last_frame_ns: u64 = 0u64
+    pub last_tick100: u64 = 0u64
+    pub last_tick33: u64 = 0u64
+    pub last_cursor: u8 = 0u8
+    pub frames: u64 = 0u64
+    pub present_ns: u64 = 0u64
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+pub fn gui_on(mut g: Gui, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        Msg.Noop => {}
+    }
+    cmds
+}
+
+// ---- State helpers ------------------------------------------------------------------------
+
+pub fn panel_geom_of(g: Gui) -> PanelGeom {
+    panel_geom(g.frame_w, g.spring.pos)
+}
+
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - clampf(t, 0.0, 1.0)
+    1.0 - u * u * u
+}
+
+// Current animated x of the sliding tab highlight (panel-local).
+pub fn current_tab_x(g: Gui) -> f32 {
+    lerpf(g.tab_from_x, g.tab_to_x, ease_out_cubic(g.tab_anim_t))
+}
+
+// True while a fired agenda reminder is still being shown in the collapsed notch.
+pub fn Gui.reminder_active(g: Gui) -> bool {
+    g.reminder_until_ms > g.now_ms && !g.reminder_text.is_empty()
+}
+
+// Which compact live activity occupies the collapsed notch right now.
+pub fn Gui.compact_kind(g: Gui) -> u8 {
+    let batt = battery_compact(g.stats.has_battery, g.stats.charging, g.stats.battery)
+    compact_kind(g.timer.running || g.timer.done, g.playing, g.reminder_active(), batt)
+}
+
+// Turns a due agenda entry into the collapsed-notch reminder (and queues its chime).
+fn fire_reminder(mut g: Gui, idx: u64, t_ms: u64) {
+    if idx >= g.agenda.len() { return }
+    let mins = g.agenda[idx].minutes
+    let txt = g.agenda[idx].text.clone()
+    g.reminder_text = reminder_label(mins, txt, 18u64)
+    g.reminder_until_ms = t_ms + REMINDER_SHOW_MS
+    g.chime_pending = true
+    if g.drips && g.win_big {
+        start_drip(mut g, DRIP_PAGE, t_ms)
+    }
+}
+
+// Re-reads agenda.txt when its contents (or today's date, for "today"/"tomorrow" lines) changed.
+pub fn reload_agenda(mut g: Gui) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(agenda_path())? } catch { e => "" }
+    if raw == g.agenda_raw && g.lt.days == g.agenda_days { return false }
+    g.agenda_raw = raw.clone()
+    g.agenda_days = g.lt.days
+    g.agenda = parse_agenda(raw, g.lt.days)
+    true
+}
+
+fn switch_page(mut g: Gui, p: Page, t_ms: u64) {
+    if p == g.page { return }
+    let old = g.page
+    g.page = p
+    g.page_anim.start()
+    let oi = Page.index(old)
+    let ni = Page.index(p)
+    if oi < TAB_COUNT && ni < TAB_COUNT {
+        g.page_dir = if ni > oi { 1i32 } else { -1i32 }
+    } else {
+        g.page_dir = 1i32
+    }
+    // Slide the highlight only between real tab pages; Settings/Shelf fade it out.
+    if ni < TAB_COUNT {
+        let cur = current_tab_x(g)
+        g.tab_from_x = cur
+        g.tab_to_x = tab_rect(ni).x
+        g.tab_anim_t = 0.0
+    }
+    g.press = Hit.None
+    g.hover_hit = Hit.None
+    // A page switch while the island is open sheds a small burst of blood.
+    if g.drips && g.spring.pos >= 0.5 {
+        start_drip(mut g, DRIP_PAGE, t_ms)
+    }
+}
+
+fn cycle_page(mut g: Gui, delta: i64, t_ms: u64) {
+    if delta > 0i64 { switch_page(mut g, g.page.next(), t_ms) }
+    else if delta < 0i64 { switch_page(mut g, g.page.prev(), t_ms) }
+}
+
+fn start_drip(mut g: Gui, kind: u8, t_ms: u64) {
+    if !g.drips || kind == 0u8 { return }
+    g.drip_kind = kind
+    g.drip_start_ms = t_ms
+}
+
+fn toggle_pin(mut g: Gui, t_ms: u64) {
+    g.pinned = !g.pinned
+    if g.pinned {
+        g.leave_at_ms = 0u64
+    } else if !(g.hover && g.hover_ready) {
+        g.leave_at_ms = t_ms + 60u64
+    }
+}
+
+pub fn hotkey_event(mut g: Gui, id: i32, t_ms: u64) {
+    if id == HOTKEY_TOGGLE {
+        g.pinned = !g.pinned
+        g.hover = false
+        g.hover_ready = false
+        g.hover_at_ms = 0u64
+        g.press = Hit.None
+        g.hover_hit = Hit.None
+        if g.pinned {
+            g.leave_at_ms = 0u64
+        } else {
+            g.leave_at_ms = t_ms + 60u64
+        }
+    } else if id == HOTKEY_QUIT {
+        g.quit = true
+    } else if id == HOTKEY_TIMER {
+        timer_toggle(mut g.timer, t_ms)
+        g.hover_hit = Hit.None
+    }
+}
+
+// Updates the highlighted control under the pointer.
+pub fn update_hover_hit(mut g: Gui) {
+    if g.hover && g.spring.pos >= 0.72 {
+        let geom = panel_geom_of(g)
+        g.hover_hit = hit_test(g.ptr_x - geom.panel_x, g.ptr_y, g.page, g.shelf_items.len())
+    } else {
+        g.hover_hit = Hit.None
+    }
+}
+
+// ---- Shelf helpers ------------------------------------------------------------------------
+
+fn shelf_add(mut g: Gui, path: str) -> bool {
+    if !g.shelf || path.is_empty() { return false }
+    if g.shelf_items.len() >= shelf_max() { return false }
+    if g.shelf_items.contains(path) { return false }
+    g.shelf_items.push(path.clone())
+    true
+}
+
+fn shelf_remove_at(mut g: Gui, idx: u64) {
+    let next: Vec<str> = []
+    let i = 0u64
+    while i < g.shelf_items.len() {
+        if i != idx { next.push(g.shelf_items[i].clone()) }
+        i += 1u64
+    }
+    g.shelf_items = next
+}
+
+// Applies a completed file drop: keeps up to six unique paths and shows the Shelf page pinned.
+pub fn apply_dropped(mut g: Gui, paths: Vec<str>, t_ms: u64) {
+    if !g.shelf { return }
+    let added = 0u64
+    let i = 0u64
+    while i < paths.len() {
+        if shelf_add(mut g, paths[i].clone()) { added += 1u64 }
+        i += 1u64
+    }
+    if added == 0u64 { return }
+    if g.page != Page.Shelf {
+        switch_page(mut g, Page.Shelf, t_ms)
+    } else if g.drips && g.spring.pos >= 0.5 {
+        start_drip(mut g, DRIP_PAGE, t_ms)
+    }
+    g.pinned = true
+    g.hover = false
+    g.hover_ready = false
+    g.hover_at_ms = 0u64
+    g.leave_at_ms = 0u64
+    g.press = Hit.None
+    g.hover_hit = Hit.None
+}
+
+// ---- Pointer handling ---------------------------------------------------------------------
+
+// True when a window-local point is inside the panel's hover zone (the panel plus the shadow
+// lip). Points below it — the transparent drip-fall area while the overlay is tall — count as
+// "outside" so the notch is not held open by a pointer beneath it.
+fn in_hover_zone(g: Gui, geom: PanelGeom, x: f32, y: f32) -> bool {
+    let lip = if g.spring.pos > 0.5 { 24.0 } else { 2.0 }
+    x >= geom.panel_x - 6.0 && x <= geom.panel_x + geom.panel_w + 6.0 && y >= 0.0 && y <= geom.panel_h + lip
+}
+
+fn pointer_leave(mut g: Gui) {
+    g.hover = false
+    g.hover_ready = false
+    g.hover_at_ms = 0u64
+    g.hover_hit = Hit.None
+    g.press = Hit.None
+    if !g.pinned && !g.mouse_down && g.leave_at_ms == 0u64 && (g.spring.pos > 0.25 || g.spring.target > 0.5) {
+        g.leave_at_ms = g.now_ms + HOVER_GRACE_MS
+    }
+}
+
+fn dismiss_open(mut g: Gui) {
+    if g.pinned || g.spring.pos > 0.5 {
+        g.pinned = false
+        g.hover = false
+        g.hover_ready = false
+        g.hover_at_ms = 0u64
+        g.leave_at_ms = g.now_ms + 40u64
+    }
+}
+
+// Raw pointer handling. Coordinates arrive as 1/16 pt fixed-point; leave is (-1, -1).
+pub fn pointer_event(mut g: Gui, e: ui.engine.HostEvent) {
+    if e.kind == ui.engine.EV_MOVE {
+        let x = e.a.to_f32() / 16.0
+        let y = e.b.to_f32() / 16.0
+        if x < 0.0 || y < 0.0 {
+            pointer_leave(mut g)
+            return
+        }
+        let geom = panel_geom_of(g)
+        if !in_hover_zone(g, geom, x, y) {
+            pointer_leave(mut g)
+            return
+        }
+        g.hover = true
+        g.ptr_x = x
+        g.ptr_y = y
+        g.leave_at_ms = 0u64
+        if !g.hover_ready && !g.pinned {
+            if g.spring.pos < 0.2 {
+                if g.hover_at_ms == 0u64 {
+                    g.hover_at_ms = g.now_ms + HOVER_INTENT_MS
+                }
+            } else {
+                g.hover_ready = true
+                g.hover_at_ms = 0u64
+            }
+        }
+        update_hover_hit(mut g)
+    } else if e.kind == ui.engine.EV_DOWN {
+        let button = (e.mods >> 16u32) & 3u32
+        if button != 0u32 { return }
+        g.mouse_down = true
+        let x = e.a.to_f32() / 16.0
+        let y = e.b.to_f32() / 16.0
+        g.ptr_x = x
+        g.ptr_y = y
+        if g.spring.pos < 0.5 {
+            // Clicking the collapsed notch pins it open.
+            g.hover = true
+            g.hover_ready = true
+            g.hover_at_ms = 0u64
+            g.pinned = true
+            g.leave_at_ms = 0u64
+            return
+        }
+        let geom = panel_geom_of(g)
+        let lx = x - geom.panel_x
+        let ly = y
+        let in_zone = in_hover_zone(g, geom, x, y)
+        if !in_zone {
+            // Click in the transparent area below the panel (drip zone / shadow lip): dismiss.
+            dismiss_open(mut g)
+            return
+        }
+        let hit = hit_test(lx, ly, g.page, g.shelf_items.len())
+        if g.spring.pos < 0.85 {
+            if hit is Hit.Body || hit is Hit.Pin || hit is Hit.None { toggle_pin(mut g, g.now_ms) }
+            return
+        }
+        g.hover = true
+        g.press = hit
+        match hit {
+            Hit.Tab(i) => {
+                switch_page(mut g, page_from_index(i), g.now_ms)
+            }
+            Hit.Settings => {
+                switch_page(mut g, Page.Settings, g.now_ms)
+            }
+            Hit.Shelf => {
+                if g.shelf { switch_page(mut g, Page.Shelf, g.now_ms) }
+            }
+            Hit.Pin => {
+                toggle_pin(mut g, g.now_ms)
+            }
+            Hit.MediaPrev => {
+                g.send_vk = VK_MEDIA_PREV
+            }
+            Hit.MediaPlay => {
+                g.playing = !g.playing
+                g.send_vk = VK_MEDIA_PLAY_PAUSE
+            }
+            Hit.MediaNext => {
+                g.send_vk = VK_MEDIA_NEXT
+            }
+            Hit.CalPrev => {
+                let (ny, nm) = shift_month(g.cal_y, g.cal_m, -1i64)
+                g.cal_y = ny
+                g.cal_m = nm
+                g.press = Hit.None
+            }
+            Hit.CalNext => {
+                let (ny, nm) = shift_month(g.cal_y, g.cal_m, 1i64)
+                g.cal_y = ny
+                g.cal_m = nm
+                g.press = Hit.None
+            }
+            Hit.CalDay(ci) => {
+                let grid = calendar_grid(g.cal_y, g.cal_m)
+                if ci < grid.cells.len() {
+                    let cell = grid.cells[ci]
+                    g.cal_sel = cell.abs
+                    if !cell.in_month {
+                        g.cal_y = cell.y
+                        g.cal_m = cell.m
+                    }
+                }
+                g.press = Hit.None
+            }
+            Hit.TimerMode(m) => {
+                timer_set_mode(mut g.timer, if m == 0u64 { TIMER_MODE_COUNTDOWN } else { TIMER_MODE_STOPWATCH }, g.now_ms)
+                g.press = Hit.None
+            }
+            Hit.Preset(i) => {
+                timer_set_duration(mut g.timer, preset_ms(i))
+                g.press = Hit.None
+            }
+            Hit.TimerToggle => {
+                timer_toggle(mut g.timer, g.now_ms)
+            }
+            Hit.TimerReset => {
+                timer_reset(mut g.timer)
+                g.press = Hit.None
+            }
+            Hit.ShelfOpen(i) => {
+                if i < g.shelf_items.len() { g.open_index = i.to_i64() }
+                g.press = Hit.None
+            }
+            Hit.ShelfRemove(i) => {
+                shelf_remove_at(mut g, i)
+                g.press = Hit.None
+            }
+            Hit.ShelfClear => {
+                g.shelf_items.clear()
+                g.press = Hit.None
+            }
+            Hit.SetTheme => {
+                g.theme = if g.theme == 0u8 { 1u8 } else { 0u8 }
+                g.settings_dirty = true
+                g.press = Hit.None
+            }
+            Hit.SetChime => {
+                g.chime = !g.chime
+                g.settings_dirty = true
+                g.press = Hit.None
+            }
+            Hit.SetAgenda => {
+                g.agenda_on = !g.agenda_on
+                g.settings_dirty = true
+                if !g.agenda_on {
+                    g.reminder_text = ""
+                    g.reminder_until_ms = 0u64
+                }
+                g.press = Hit.None
+            }
+            Hit.SetAutostart => {
+                g.autostart = !g.autostart
+                g.autostart_dirty = true
+                g.settings_dirty = true
+                g.press = Hit.None
+            }
+            Hit.SetDrips => {
+                g.drips = !g.drips
+                g.settings_dirty = true
+                if !g.drips {
+                    g.drip_kind = 0u8
+                    g.drip_start_ms = 0u64
+                } else if g.spring.pos >= 0.5 {
+                    start_drip(mut g, DRIP_PAGE, g.now_ms)
+                }
+                g.press = Hit.None
+            }
+            Hit.SetShelf => {
+                g.shelf = !g.shelf
+                g.settings_dirty = true
+                if !g.shelf && g.page == Page.Shelf {
+                    switch_page(mut g, Page.Media, g.now_ms)
+                }
+                g.press = Hit.None
+            }
+            Hit.Quit => {
+                g.quit = true
+                g.press = Hit.None
+            }
+            Hit.Body => {
+                toggle_pin(mut g, g.now_ms)
+            }
+            Hit.None => {}
+        }
+        update_hover_hit(mut g)
+    } else if e.kind == ui.engine.EV_UP {
+        g.mouse_down = false
+        g.press = Hit.None
+    } else if e.kind == ui.engine.EV_SCROLL {
+        if g.spring.pos >= 0.85 && g.now_ms >= g.last_wheel_ms + WHEEL_DEBOUNCE_MS {
+            let dy = e.b
+            if dy != 0i32 {
+                g.last_wheel_ms = g.now_ms
+                if dy > 0i32 { cycle_page(mut g, -1i64, g.now_ms) }
+                else { cycle_page(mut g, 1i64, g.now_ms) }
+                update_hover_hit(mut g)
+            }
+        }
+    }
+}
+
+// Advances timers, hover intent, the spring, page/tab animations, drips and stat tweens.
+pub fn update(mut g: Gui, dt: f32, t_ms: u64) {
+    g.now_ms = t_ms
+    // Hover intent: a brief dwell before the notch opens so a passing pointer does not pop it.
+    if g.hover && !g.hover_ready {
+        if g.hover_at_ms == 0u64 && g.spring.pos >= 0.2 {
+            g.hover_ready = true
+            g.hover_at_ms = 0u64
+        } else if g.hover_at_ms != 0u64 && t_ms >= g.hover_at_ms {
+            g.hover_ready = true
+            g.hover_at_ms = 0u64
+        }
+    }
+    if g.leave_at_ms != 0u64 && t_ms >= g.leave_at_ms {
+        g.leave_at_ms = 0u64
+    }
+    let desired = g.pinned || (g.hover && g.hover_ready) || g.leave_at_ms != 0u64
+    g.spring.set_target(if desired { 1.0 } else { 0.0 })
+    if g.spring.target > 0.5 {
+        g.spring.step(dt, SPRING_OPEN_K, SPRING_OPEN_C)
+    } else {
+        g.spring.step(dt, SPRING_CLOSE_K, SPRING_CLOSE_C)
+    }
+    // Opening burst: starts once when an expansion begins while drips are enabled.
+    if g.drips && g.spring.target > 0.5 && g.drip_kind == 0u8 && g.spring.pos < 0.35 {
+        start_drip(mut g, DRIP_OPEN, t_ms)
+    }
+    if g.drip_kind != 0u8 && !drip_active(g.drip_kind, g.drip_start_ms, t_ms) {
+        g.drip_kind = 0u8
+        g.drip_start_ms = 0u64
+    }
+    if g.spring.pos == 0.0 && g.spring.target == 0.0 {
+        g.drip_kind = 0u8
+        g.drip_start_ms = 0u64
+    }
+    if g.tab_anim_t < 1.0 {
+        let nx = g.tab_anim_t + dt / 0.18
+        g.tab_anim_t = if nx >= 1.0 { 1.0 } else { nx }
+    }
+    g.page_anim.step(dt)
+    // A fired reminder stays in the collapsed notch for REMINDER_SHOW_MS, then clears.
+    if g.reminder_until_ms != 0u64 && t_ms >= g.reminder_until_ms {
+        g.reminder_until_ms = 0u64
+        g.reminder_text = ""
+    }
+    if g.stats_fresh {
+        let k = clampf(dt * 9.0, 0.0, 1.0)
+        let tc = g.stats.cpu
+        let tm = g.stats.mem_frac * 100.0
+        let tb = g.stats.battery * 100.0
+        if absf(g.cpu_disp - tc) > 0.005 { g.cpu_disp = g.cpu_disp + (tc - g.cpu_disp) * k }
+        if absf(g.mem_disp - tm) > 0.005 { g.mem_disp = g.mem_disp + (tm - g.mem_disp) * k }
+        if absf(g.bat_disp - tb) > 0.005 { g.bat_disp = g.bat_disp + (tb - g.bat_disp) * k }
+    }
+}
+
+// Whether the loop should present another frame without external input.
+pub fn anim_needed(g: Gui) -> bool {
+    if !g.spring.at_rest() { return true }
+    if g.page_anim.t < 1.0 { return true }
+    if g.tab_anim_t < 1.0 { return true }
+    if g.drip_kind != 0u8 { return true }
+    if g.stats_fresh {
+        if absf(g.cpu_disp - g.stats.cpu) > 0.05 { return true }
+        if absf(g.mem_disp - g.stats.mem_frac * 100.0) > 0.05 { return true }
+        if absf(g.bat_disp - g.stats.battery * 100.0) > 0.1 { return true }
+    }
+    // (The finished-timer pulse, the low-battery / reminder pulse and the compact equalizer are
+    // driven at 10 fps by the loop's dirty tick instead of continuous frames.)
+    // Expanded media page equalizer.
+    if g.spring.pos > 0.5 && g.page == Page.Media && g.playing { return true }
+    false
+}
+
+// ---- Clock and stats sampling -------------------------------------------------------------
+
+pub fn refresh_clock(mut g: Gui) needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let off = try { std.sys.Clock.zone_offset(wall)? } catch { e => 0i64 }
+    g.offset_s = off
+    let secs = floor_div(wall.ns, 1_000_000_000i64) + off
+    g.secs = secs
+    g.lt = local_from_secs(secs)
+    g.have_time = true
+    if !g.cal_init {
+        g.cal_y = g.lt.y
+        g.cal_m = g.lt.mo
+        g.cal_sel = g.lt.days
+        g.cal_init = true
+    }
+}
+
+pub fn sample_stats(mut g: Gui) needs { WinSys } {
+    let s = g.monitor.sample()
+    g.stats = s
+    if !g.stats_fresh {
+        g.stats_fresh = true
+        g.cpu_disp = s.cpu
+        g.mem_disp = s.mem_frac * 100.0
+        g.bat_disp = s.battery * 100.0
+    }
+}
+
+// ---- Window geometry ----------------------------------------------------------------------
+
+fn center_window(mut sh: ui.Window, g: Gui, w_pt: f32) needs { ui.WindowHost } {
+    let x = g.disp_x + (g.disp_w - w_pt) * 0.5
+    let _ = sh.set_panel_origin(x, g.disp_y)
+}
+
+pub fn refresh_display(mut sh: ui.Window, mut g: Gui) needs { ui.WindowHost } {
+    match ui.Window.window_display(sh) {
+        .Some(m) => {
+            let f = m.frame_rect()
+            g.disp_x = f.x
+            g.disp_y = f.y
+            g.disp_w = f.w
+            g.disp_h = f.h
+            if g.win_big { center_window(mut sh, g, WINDOW_EXP_W) } else { center_window(mut sh, g, COLLAPSED_W) }
+        }
+        .None => {}
+    }
+}
+
+// Native window sizing: 196x30 collapsed, 580x210 expanded, 580x404 while blood is falling.
+// Resizes happen only at the edges of expansion/collapse and at the start/end of a drip burst.
+pub fn sync_window(mut sh: ui.Window, mut g: Gui, t_ms: u64) needs { ui.WindowHost } {
+    let big = wants_big_window(g.spring.target, g.spring.pos)
+    let tall = g.drips && drip_active(g.drip_kind, g.drip_start_ms, t_ms)
+    if !g.win_big && big {
+        g.win_big = true
+        g.frame_w = WINDOW_EXP_W
+        g.frame_h = if tall { WINDOW_DRIP_H } else { WINDOW_EXP_H }
+        center_window(mut sh, g, WINDOW_EXP_W)
+        if tall { sh.set_logical_size(580u32, 404u32) } else { sh.set_logical_size(580u32, 210u32) }
+    } else if g.win_big && !big && g.spring.pos <= 0.0005 && g.spring.target == 0.0 {
+
+        g.spring.pos = 0.0
+        g.spring.vel = 0.0
+        g.win_big = false
+        g.frame_w = COLLAPSED_W
+        g.frame_h = COLLAPSED_H
+        g.drip_kind = 0u8
+        g.drip_start_ms = 0u64
+        center_window(mut sh, g, COLLAPSED_W)
+        sh.set_logical_size(196u32, 30u32)
+    } else if g.win_big && big {
+        if tall && g.frame_h < WINDOW_DRIP_H {
+            g.frame_h = WINDOW_DRIP_H
+            sh.set_logical_size(580u32, 404u32)
+        } else if !tall && g.frame_h > WINDOW_EXP_H {
+            g.frame_h = WINDOW_EXP_H
+            sh.set_logical_size(580u32, 210u32)
+        }
+    }
+}
+
+fn update_cursor(mut sh: ui.Window, mut g: Gui) needs { ui.WindowHost } {
+    let want: u8 = if g.hover && hit_is_control(g.hover_hit) { 1u8 } else { 0u8 }
+    if want != g.last_cursor {
+        g.last_cursor = want
+        let _ = sh.set_cursor(if want == 1u8 { ui.PointerCursor.Pointer } else { ui.PointerCursor.Default })
+    }
+}
+
+// ---- View scene ---------------------------------------------------------------------------
+
+pub fn gui_draw(g: Gui, mut v: ui.View<Msg>) {
+    draw_notch(g, mut v)
+}
+
+pub fn preview_draw(g: Gui, mut v: ui.View<Msg>) {
+    draw_notch(g, mut v)
+}
+
+fn draw_notch(g: Gui, mut v: ui.View<Msg>) {
+    let geom = panel_geom_of(g)
+    let fw = g.frame_w
+    let fh = g.frame_h
+    let pal = palette(g.theme)
+    let hot = g.pinned || (g.hover && g.hover_ready) || g.spring.target > 0.5
+    let root_st = v.style(ui.Style {})
+    v.col("root", ui.Box { w: ui.Sizing.Fixed { pt: fw }, h: ui.Sizing.Fixed { pt: fh }, gap: 0.0, style: root_st }) { mut v =>
+        v.zstack_box(ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            if g.preview_bg {
+                v.canvas_static("wallpaper", ui.Size { w: fw, h: fh }, |mut c: ui.canvas.Ctx| {
+                    paint_wallpaper(mut c, fw, fh)
+                })
+            }
+            if geom.margin > 0.05 {
+                draw_shadow(mut v, geom, pal)
+            }
+            let radii = ui.CornerRadii { tl: 0.0, tr: 0.0, br: geom.radius, bl: geom.radius }
+            let rim = if hot { pal.rim_hot } else { pal.rim }
+            let pst = if g.theme == 1u8 {
+                v.style(ui.Style {
+                    bg: .Some(pal.panel_from)
+                    border: .Some(rim)
+                    border_w: 0.8
+                    radii: .Some(radii)
+                    clip_children: true
+                })
+            } else {
+                v.style(ui.Style {
+                    gradient: .Some(ui.Gradient { from: pal.panel_from, to: pal.panel_to, vertical: true, rim_alpha: 0.0 })
+                    border: .Some(rim)
+                    border_w: 0.85
+                    radii: .Some(radii)
+                    clip_children: true
+                })
+            }
+            v.col("panel_layer", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets { left: geom.panel_x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.col("panel", ui.Box { w: ui.Sizing.Fixed { pt: geom.panel_w }, h: ui.Sizing.Fixed { pt: geom.panel_h }, gap: 0.0, style: pst, align: .Center }) { mut v =>
+                    if geom.content_opacity > 0.003 {
+                        let cst = v.style(ui.Style { opacity: geom.content_opacity })
+                        v.col("content", ui.Box { w: ui.Sizing.Fixed { pt: EXPANDED_W }, h: ui.Sizing.Fixed { pt: EXPANDED_H }, gap: 6.0, style: cst }) { mut v =>
+                            draw_page_slot(g, mut v, pal)
+                            draw_tab_bar(g, mut v, pal)
+                        }
+                    }
+                }
+            }
+            let compact_op = compact_opacity(g.spring.pos)
+            if compact_op > 0.01 {
+                let ck = g.compact_kind()
+                if ck == COMPACT_BRAND {
+                    if idle_brand_visible(g.spring.pos, false) {
+                        draw_brand(g, mut v, geom, pal, compact_op)
+                    }
+                } else {
+                    draw_compact(g, mut v, geom, pal, compact_op, ck)
+                }
+            }
+            if g.drip_kind != 0u8 && drip_active(g.drip_kind, g.drip_start_ms, g.now_ms) {
+                let age = (g.now_ms - g.drip_start_ms).to_f32() / 1000.0
+                v.canvas_static("drips", ui.Size { w: fw, h: fh }, |mut c: ui.canvas.Ctx| {
+                    paint_drips(mut c, geom, g.drip_kind, age, pal)
+                })
+            }
+        })
+    }
+}
+
+// Soft shadow behind the panel: 12 stacked rounded layers (outermost faintest) in the theme's
+// shadow colour. Only present while the window is expanded.
+fn draw_shadow(mut v: ui.View<Msg>, geom: PanelGeom, pal: Palette) {
+    let p = clampf(geom.margin / SHADOW_X, 0.0, 1.0)
+    let n = 12u64
+    let max_grow = 21.0 * p
+    let base_x = maxf(0.0, geom.panel_x - max_grow)
+    v.col("shadow_layer", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets { left: base_x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.zstack_box(ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            let k = 0u64
+            while k < n {
+                let frac = 1.0 - k.to_f32() / (n - 1u64).to_f32()
+                let grow = max_grow * frac
+                let extra = 24.0 * p * frac + 4.0 * p
+                let w = geom.panel_w + 2.0 * grow
+                let h = geom.panel_h + extra
+                let shade = 1.04 - frac
+                let alpha = 0.058 * p * shade * shade
+                let r = geom.radius + grow
+                let st = v.style(ui.Style {
+                    bg: .Some(with_alpha(pal.shadow, alpha))
+                    radii: .Some(ui.CornerRadii { tl: 0.0, tr: 0.0, br: r, bl: r })
+                })
+                v.col("shw_${k}", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets { left: maxf(0.0, max_grow - grow), top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.rect("shr_${k}", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h }, style: st })
+                }
+                k += 1u64
+            }
+        })
+    }
+}
+
+// Compact live activity inside the collapsed notch, chosen by `kind`: timer ring + time,
+// pulsing bell + reminder label, mini equalizer (media), or battery glyph + percent.
+fn draw_compact(g: Gui, mut v: ui.View<Msg>, geom: PanelGeom, pal: Palette, op: f32, kind: u8) {
+    let cst = v.style(ui.Style { opacity: op })
+    let t_s = g.now_ms.to_f32() / 1000.0
+    let pulse = 0.55 + 0.45 * absf(std.f32.sin(t_s * 3.6))
+    v.col("compact_layer", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets { left: geom.panel_x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("compact", ui.Box { w: ui.Sizing.Fixed { pt: geom.panel_w }, h: ui.Sizing.Fixed { pt: geom.panel_h }, gap: 0.0, justify: .Center, align: .Center, style: cst }) { mut v =>
+            if kind == COMPACT_TIMER {
+                let done = g.timer.done
+                let p = if done { pulse } else { 1.0 }
+                let fill = if done { with_alpha(pal.accent, p) } else { pal.accent }
+                let frac = timer_progress(g.timer, g.now_ms)
+                let txt = fmt_mmss(timer_display_ms(g.timer, g.now_ms))
+                let ink = if done { fill } else { pal.ink }
+                v.row("compact_timer", ui.Box { w: .Hug, h: .Hug, gap: 6.0, justify: .Center, align: .Center }) { mut v =>
+                    v.canvas_static("compact_ring", ui.Size { w: 16.0, h: 16.0 }, |mut c: ui.canvas.Ctx| {
+                        paint_ring(mut c, 16.0, frac, with_alpha(pal.ink, 0.16), fill, 2.2)
+                    })
+                    let st_txt = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(ink) })
+                    v.text("compact_time", txt, st_txt)
+                }
+            } else if kind == COMPACT_REMINDER {
+                v.row("compact_rem", ui.Box { w: .Hug, h: .Hug, gap: 5.0, justify: .Center, align: .Center }) { mut v =>
+                    v.canvas_static("compact_bell", ui.Size { w: 16.0, h: 16.0 }, |mut c: ui.canvas.Ctx| {
+                        paint_bell_icon(mut c, with_alpha(pal.accent, pulse))
+                    })
+                    let st_txt = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+                    v.text("compact_rem_txt", g.reminder_text.clone(), st_txt)
+                }
+            } else if kind == COMPACT_MEDIA {
+                v.canvas_static("compact_eq", ui.Size { w: 34.0, h: 16.0 }, |mut c: ui.canvas.Ctx| {
+                    paint_mini_eq(mut c, true, t_s, pal.accent)
+                })
+            } else if kind == COMPACT_BATTERY {
+                let charging = g.stats.charging
+                let pct = g.bat_disp / 100.0
+                let ink = if charging { pal.ink } else { with_alpha(pal.accent, pulse) }
+                v.row("compact_batt", ui.Box { w: .Hug, h: .Hug, gap: 5.0, justify: .Center, align: .Center }) { mut v =>
+                    v.canvas_static("compact_batt_ic", ui.Size { w: 24.0, h: 16.0 }, |mut c: ui.canvas.Ctx| {
+                        paint_compact_battery(mut c, 24.0, 16.0, pct, charging, t_s, pal)
+                    })
+                    let st_txt = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(ink) })
+                    v.text("compact_batt_txt", pct_str(pct), st_txt)
+                }
+            }
+        }
+    }
+}
+
+// Idle wordmark in the collapsed notch: "Bloodnotch" with a per-letter ripple/shimmer and a
+// flowing two-layer blood ribbon underneath. Shown only when no compact activity is active.
+fn draw_brand(g: Gui, mut v: ui.View<Msg>, geom: PanelGeom, pal: Palette, op: f32) {
+    let t_s = g.now_ms.to_f32() / 1000.0
+    let cst = v.style(ui.Style { opacity: op })
+    let word = "Bloodnotch"
+    v.col("brand_layer", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets { left: geom.panel_x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("brand_box", ui.Box { w: ui.Sizing.Fixed { pt: geom.panel_w }, h: ui.Sizing.Fixed { pt: geom.panel_h }, gap: 0.0, justify: .Center, align: .Center, style: cst }) { mut v =>
+            v.col("brand_stack", ui.Box { w: .Hug, h: .Hug, gap: 0.0, justify: .Center, align: .Center }) { mut v =>
+                v.row("brand_word", ui.Box { w: .Hug, h: ui.Sizing.Fixed { pt: 18.0 }, gap: 0.5, align: .Start }) { mut v =>
+                    let i = 0u64
+                    while i < 10u64 {
+                        let ch = word[i..i + 1u64].clone()
+                        let bob = brand_bob(i, t_s)
+                        let mix = brand_shimmer(i, t_s) * 0.8
+                        let ink = ui.Color.mix_srgb(pal.ink, pal.accent, mix)
+                        let lst = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), color: .Some(ink) })
+                        v.col("bw_${i}", ui.Box { w: .Hug, h: .Hug, gap: 0.0, pad: ui.Insets { left: 0.0, top: bob, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            v.text("bl_${i}", ch, lst)
+                        }
+                        i += 1u64
+                    }
+                }
+                v.canvas_static("brand_wave", ui.Size { w: 112.0, h: 8.0 }, |mut c: ui.canvas.Ctx| {
+                    paint_brand_wave(mut c, 112.0, 8.0, t_s, pal)
+                })
+            }
+        }
+    }
+}
+
+// Page area with a horizontal slide transition clipped to the page slot.
+fn draw_page_slot(g: Gui, mut v: ui.View<Msg>, pal: Palette) {
+    let ease = ease_out_cubic(g.page_anim.t)
+    let shift = (1.0 - ease) * 18.0
+    let lp = COL_X + (if g.page_dir >= 0i32 { shift } else { -shift })
+    let rp = COL_X + (if g.page_dir >= 0i32 { -shift } else { shift })
+    let pst = v.style(ui.Style { opacity: 0.45 + 0.55 * ease })
+    let clipst = v.style(ui.Style { clip_children: true })
+    v.col("page_clip", ui.Box {
+        w: ui.Sizing.Fixed { pt: EXPANDED_W }
+        h: ui.Sizing.Fixed { pt: PAGE_Y + PAGE_H }
+        gap: 0.0
+        style: clipst
+        pad: ui.Insets { left: 0.0, top: PAGE_Y, right: 0.0, bottom: 0.0 }
+    }) { mut v =>
+        v.col("page", ui.Box {
+            w: ui.Sizing.Fixed { pt: EXPANDED_W }
+            h: ui.Sizing.Fixed { pt: PAGE_H }
+            gap: 0.0
+            style: pst
+            pad: ui.Insets { left: lp, top: 0.0, right: rp, bottom: 0.0 }
+        }) { mut v =>
+            match g.page {
+                Page.Media => draw_media_page(g, mut v, pal)
+                Page.Clock => draw_clock_page(g, mut v, pal)
+                Page.System => draw_system_page(g, mut v, pal)
+                Page.Timer => draw_timer_page(g, mut v, pal)
+                Page.Calendar => draw_calendar_page(g, mut v, pal)
+                Page.Shelf => draw_shelf_page(g, mut v, pal)
+                Page.Settings => draw_settings_page(g, mut v, pal)
+            }
+        }
+    }
+}
+
+// ---- Media page ---------------------------------------------------------------------------
+
+fn draw_media_page(g: Gui, mut v: ui.View<Msg>, pal: Palette) {
+    let t = g.now_ms.to_f32() / 1000.0
+    let tile_st = if g.theme == 1u8 {
+        v.style(ui.Style {
+            bg: .Some(pal.tile_from)
+            border: .Some(pal.tile_border)
+            border_w: 1.0
+            radius: 22.0
+        })
+    } else {
+        v.style(ui.Style {
+            gradient: .Some(ui.Gradient { from: pal.tile_from, to: pal.tile_to, vertical: true, rim_alpha: 0.0 })
+            border: .Some(pal.tile_border)
+            border_w: 1.0
+            radius: 22.0
+        })
+    }
+    let st_label = v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_SEMIBOLD), color: .Some(pal.accent) })
+    let st_title = v.style(ui.Style { font: ui.Font.sized(21.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+    let st_sub = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(pal.muted) })
+    let st_hint = v.style(ui.Style { font: ui.Font.aligned(8.5, ui.FACE_SEMIBOLD, .Right), color: .Some(pal.muted) })
+    let ink_soft = with_alpha(pal.ink, 0.90)
+    let ink_strong = with_alpha(pal.ink, 0.98)
+    let btn_base = with_alpha(pal.ink, 0.06)
+    let btn_hover = with_alpha(pal.ink, 0.11)
+    let btn_press = with_alpha(pal.ink, 0.17)
+    let hov_prev = g.hover_hit == Hit.MediaPrev
+    let dn_prev = g.press == Hit.MediaPrev
+    let bg_prev = if dn_prev { btn_press } else if hov_prev { btn_hover } else { btn_base }
+    let hov_next = g.hover_hit == Hit.MediaNext
+    let dn_next = g.press == Hit.MediaNext
+    let bg_next = if dn_next { btn_press } else if hov_next { btn_hover } else { btn_base }
+    let hov_play = g.hover_hit == Hit.MediaPlay
+    let dn_play = g.press == Hit.MediaPlay
+    let play_hover = if g.theme == 1u8 { ui.Color.srgb(255u8, 86u8, 102u8, 1.0) } else { ui.Color.srgb(255u8, 72u8, 88u8, 1.0) }
+    let play_press = if g.theme == 1u8 { ui.Color.srgb(222u8, 40u8, 58u8, 1.0) } else { ui.Color.srgb(206u8, 24u8, 42u8, 1.0) }
+    let bg_play = if dn_play { play_press } else if hov_play { play_hover } else { pal.accent }
+    let st_prev = v.style(ui.Style { bg: .Some(bg_prev), radius: 17.0, border: .Some(pal.hairline), border_w: 0.8 })
+    let st_next = v.style(ui.Style { bg: .Some(bg_next), radius: 17.0, border: .Some(pal.hairline), border_w: 0.8 })
+    let st_play = v.style(ui.Style { bg: .Some(bg_play), radius: 22.0, scale: if dn_play { 0.94 } else { 1.0 }, anchor_x: 0.5, anchor_y: 0.5 })
+    v.row("media", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: PAGE_H }, gap: 22.0, align: .Center }) { mut v =>
+        v.col("tile", ui.Box { w: ui.Sizing.Fixed { pt: MEDIA_TILE }, h: ui.Sizing.Fixed { pt: MEDIA_TILE }, gap: 0.0, style: tile_st }) { mut v =>
+            v.canvas_static("art", ui.Size { w: MEDIA_TILE, h: MEDIA_TILE }, |mut c: ui.canvas.Ctx| {
+                paint_drop(mut c, 25.0, 11.0, 36.0, pal.accent, with_alpha(pal.ink, 0.75))
+                paint_equalizer(mut c, 16.0, 50.0, 54.0, 22.0, g.playing, t, pal.accent, with_alpha(pal.ink, 0.24))
+            })
+        }
+        v.col("mtext", ui.Box { w: ui.Sizing.Fixed { pt: 364.0 }, h: ui.Sizing.Fixed { pt: PAGE_H }, gap: 0.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.text_box("mlabel", "NOW PLAYING", ui.Sizing.Fixed { pt: 340.0 }, ui.Sizing.Fixed { pt: 13.0 }, st_label)
+            v.rect("mg1", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 1.0 } })
+            v.text_box("mtitle", "Media controls", ui.Sizing.Fixed { pt: 340.0 }, ui.Sizing.Fixed { pt: 28.0 }, st_title)
+            v.text_box("msub", "Prev · Play/Pause · Next", ui.Sizing.Fixed { pt: 340.0 }, ui.Sizing.Fixed { pt: 16.0 }, st_sub)
+            v.rect("mg2", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 6.0 } })
+            v.row("mcontrols", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 44.0 }, gap: 10.0, align: .Center }) { mut v =>
+                v.col("mprev", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 }, gap: 0.0, style: st_prev }) { mut v =>
+                    v.canvas_static("mprev_ic", ui.Size { w: 34.0, h: 34.0 }, |mut c: ui.canvas.Ctx| {
+                        paint_media_icon(mut c, 1u8, 34.0, 34.0, if dn_prev { ink_strong } else { ink_soft })
+                    })
+                }
+                v.col("mplay", ui.Box { w: ui.Sizing.Fixed { pt: 44.0 }, h: ui.Sizing.Fixed { pt: 44.0 }, gap: 0.0, style: st_play }) { mut v =>
+                    v.canvas_static("mplay_ic", ui.Size { w: 44.0, h: 44.0 }, |mut c: ui.canvas.Ctx| {
+                        paint_media_icon(mut c, if g.playing { 3u8 } else { 2u8 }, 44.0, 44.0, with_alpha(pal.ink, 0.99))
+                    })
+                }
+                v.col("mnext", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 }, gap: 0.0, style: st_next }) { mut v =>
+                    v.canvas_static("mnext_ic", ui.Size { w: 34.0, h: 34.0 }, |mut c: ui.canvas.Ctx| {
+                        paint_media_icon(mut c, 4u8, 34.0, 34.0, if dn_next { ink_strong } else { ink_soft })
+                    })
+                }
+                v.space()
+                v.text_box("mhint", "SYSTEM MEDIA KEYS", ui.Sizing.Fixed { pt: 160.0 }, ui.Sizing.Fixed { pt: 16.0 }, st_hint)
+            }
+        }
+    }
+}
+
+// ---- Clock page ---------------------------------------------------------------------------
+
+fn draw_clock_page(g: Gui, mut v: ui.View<Msg>, pal: Palette) {
+    let st_big = v.style(ui.Style { font: ui.Font.sized(46.0, ui.FACE_BOLD), color: .Some(pal.ink) })
+    let st_secs = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(pal.accent) })
+    let st_date = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(pal.muted) })
+    let st_micro = v.style(ui.Style { font: ui.Font.sized(8.5, ui.FACE_SEMIBOLD), color: .Some(pal.dim) })
+    let lt = g.lt
+    let (iy, wk) = iso_week(lt.y, lt.mo, lt.d)
+    let doy = day_of_year(lt.y, lt.mo, lt.d)
+    let diy = days_in_year(lt.y)
+    let micro = std.text.join(["WEEK ", std.text.show(wk), " · DAY ", std.text.show(doy), " OF ", std.text.show(diy)], "")
+    v.row("clock_page", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: PAGE_H }, gap: 0.0, align: .Start }) { mut v =>
+        v.col("clk_left", ui.Box { w: ui.Sizing.Fixed { pt: 260.0 }, h: ui.Sizing.Fixed { pt: PAGE_H }, gap: 0.0 }) { mut v =>
+            v.row("clk_time", ui.Box { w: ui.Sizing.Fixed { pt: 260.0 }, h: ui.Sizing.Fixed { pt: 58.0 }, gap: 5.0, align: .End }) { mut v =>
+                v.text_box("clk_hm", hhmm(lt), ui.Sizing.Fixed { pt: 168.0 }, ui.Sizing.Fixed { pt: 58.0 }, st_big)
+                v.col("clk_sec_wrap", ui.Box { w: ui.Sizing.Fixed { pt: 44.0 }, h: ui.Sizing.Fixed { pt: 58.0 }, gap: 0.0, pad: ui.Insets { left: 0.0, top: 27.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.text_box("clk_ss", ss(lt), ui.Sizing.Fixed { pt: 44.0 }, ui.Sizing.Fixed { pt: 18.0 }, st_secs)
+                }
+            }
+            v.rect("clk_g1", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 4.0 } })
+            v.text_box("clk_date", date_long(lt), ui.Sizing.Fixed { pt: 260.0 }, ui.Sizing.Fixed { pt: 18.0 }, st_date)
+            v.rect("clk_g2", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 8.0 } })
+            v.canvas_static("clk_bar", ui.Size { w: 256.0, h: 6.0 }, |mut c: ui.canvas.Ctx| {
+                paint_progress(mut c, 256.0, 6.0, day_progress(lt), pal.track, pal.accent)
+            })
+            v.rect("clk_g3", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 8.0 } })
+            v.text_box("clk_micro", micro, ui.Sizing.Fixed { pt: 260.0 }, ui.Sizing.Fixed { pt: 14.0 }, st_micro)
+        }
+        v.rect("clk_sp", ui.Box { w: ui.Sizing.Fixed { pt: 96.0 }, h: ui.Sizing.Fixed { pt: 1.0 } })
+        v.col("clk_face", ui.Box { w: ui.Sizing.Fixed { pt: CLOCK_SIZE }, h: ui.Sizing.Fixed { pt: PAGE_H }, gap: 0.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.canvas_static("clk_analog", ui.Size { w: CLOCK_SIZE, h: CLOCK_SIZE }, |mut c: ui.canvas.Ctx| {
+                paint_analog_clock(mut c, CLOCK_SIZE, lt, pal)
+            })
+        }
+    }
+}
+
+// ---- System page --------------------------------------------------------------------------
+
+fn draw_stat_card(mut v: ui.View<Msg>, i: u64, label: str, value: str, sub: str, frac: f32, fill: ui.Color, icon_level: f32, pal: Palette) {
+    let st_card = v.style(ui.Style {
+        bg: .Some(pal.card)
+        border: .Some(pal.hairline)
+        border_w: 0.8
+        radius: 18.0
+        pad: ui.Insets.all(12.0)
+    })
+    let st_cap = v.style(ui.Style { font: ui.Font.sized(8.0, ui.FACE_SEMIBOLD), color: .Some(pal.muted) })
+    let st_val = v.style(ui.Style { font: ui.Font.sized(21.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+    let st_sub = v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_REGULAR), color: .Some(pal.muted) })
+    v.col("card_${i}", ui.Box { w: ui.Sizing.Fixed { pt: STAT_W }, h: ui.Sizing.Fixed { pt: STAT_H }, gap: 0.0, style: st_card }) { mut v =>
+        v.row("ctop_${i}", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 14.0 }, gap: 0.0, align: .Center }) { mut v =>
+            v.text_box("clabel_${i}", label, ui.Sizing.Fixed { pt: 60.0 }, ui.Sizing.Fixed { pt: 14.0 }, st_cap)
+            v.space()
+            v.canvas_static("cicon_${i}", ui.Size { w: 14.0, h: 14.0 }, |mut c: ui.canvas.Ctx| {
+                paint_stat_icon(mut c, i, pal.accent, icon_level)
+            })
+        }
+        v.rect("cg1_${i}", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 4.0 } })
+        v.text_box("cval_${i}", value, ui.Sizing.Fixed { pt: 88.0 }, ui.Sizing.Fixed { pt: 28.0 }, st_val)
+        v.rect("cg2_${i}", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 2.0 } })
+        v.text_box("csub_${i}", sub, ui.Sizing.Fixed { pt: 88.0 }, ui.Sizing.Fixed { pt: 14.0 }, st_sub)
+        v.space()
+        v.canvas_static("cbar_${i}", ui.Size { w: 88.0, h: 4.0 }, |mut c: ui.canvas.Ctx| {
+            paint_progress(mut c, 88.0, 4.0, frac, pal.track, fill)
+        })
+    }
+}
+
+fn draw_system_page(g: Gui, mut v: ui.View<Msg>, pal: Palette) {
+    let s = g.stats
+    let bat_val = pct_str(g.bat_disp / 100.0)
+    let bat_sub = if !s.has_battery { "No battery" } else if s.charging { "Charging" } else if s.on_ac { "AC power" } else { "On battery" }
+    let bat_frac = if s.has_battery { g.bat_disp / 100.0 } else { 0.0 }
+    let bat_fill = if !s.has_battery { pal.dim } else if s.charging { pal.good } else { pal.accent }
+    let cpu_val = pct_str(g.cpu_disp / 100.0)
+    let mem_val = pct_str(g.mem_disp / 100.0)
+    let mem_sub = std.text.join([one_decimal(s.mem_used_gb), " / ", one_decimal(s.mem_total_gb), " GB"], "")
+    let up_val = uptime_str(s.uptime_s)
+    let up_frac = ((s.uptime_s % 86400u64).to_f32()) / 86400.0
+    v.row("sys_page", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: PAGE_H }, gap: STAT_GAP, align: .Start }) { mut v =>
+        draw_stat_card(mut v, 0u64, "BATTERY", bat_val, bat_sub, bat_frac, bat_fill, bat_frac, pal)
+        draw_stat_card(mut v, 1u64, "CPU", cpu_val, "Processor load", g.cpu_disp / 100.0, pal.accent, g.cpu_disp / 100.0, pal)
+        draw_stat_card(mut v, 2u64, "MEMORY", mem_val, mem_sub, g.mem_disp / 100.0, pal.accent, g.mem_disp / 100.0, pal)
+        draw_stat_card(mut v, 3u64, "UPTIME", up_val, "Since boot", up_frac, pal.accent, up_frac, pal)
+    }
+}
+
+// ---- Timer page ---------------------------------------------------------------------------
+
+fn draw_seg_pill(mut v: ui.View<Msg>, key: str, label: str, width: f32, active: bool, hovered: bool, pal: Palette) {
+    let bg = if active { pal.accent_soft } else if hovered { pal.hover_soft } else { with_alpha(pal.ink, 0.0) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        radius: 11.0
+        border: .Some(pal.accent_line)
+        border_w: if active { 0.8 } else { 0.0 }
+    })
+    let ink = if active { pal.ink } else if hovered { pal.ink } else { pal.muted }
+    let lbl = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), color: .Some(ink) })
+    v.col(key, ui.Box { w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 22.0 }, gap: 0.0, style: st, justify: .Center, align: .Center }) { mut v =>
+        v.text("${key}_lbl", label, lbl)
+    }
+}
+
+fn draw_timer_page(g: Gui, mut v: ui.View<Msg>, pal: Palette) {
+    let t = g.timer
+    let now = g.now_ms
+    let is_timer = t.mode == TIMER_MODE_COUNTDOWN
+    let ms = timer_display_ms(t, now)
+    let frac = timer_progress(t, now)
+    let done = t.done
+    let pulse = if done { 0.55 + 0.45 * absf(std.f32.sin(now.to_f32() / 1000.0 * 3.6)) } else { 1.0 }
+    let ring_fill = if done { with_alpha(pal.accent, pulse) } else { pal.accent }
+    let hov_tm = g.hover_hit == Hit.TimerToggle
+    let dn_tm = g.press == Hit.TimerToggle
+    let hov_reset = g.hover_hit == Hit.TimerReset
+    let dn_reset = g.press == Hit.TimerReset
+    let play_base = if g.theme == 1u8 { ui.Color.srgb(255u8, 86u8, 102u8, 1.0) } else { ui.Color.srgb(255u8, 72u8, 88u8, 1.0) }
+    let play_press = if g.theme == 1u8 { ui.Color.srgb(222u8, 40u8, 58u8, 1.0) } else { ui.Color.srgb(206u8, 24u8, 42u8, 1.0) }
+    let play_bg = if dn_tm { play_press } else if hov_tm { play_base } else { pal.accent }
+    let st_play = v.style(ui.Style { bg: .Some(play_bg), radius: 22.0, scale: if dn_tm { 0.94 } else { 1.0 }, anchor_x: 0.5, anchor_y: 0.5 })
+    let reset_bg = if dn_reset { with_alpha(pal.ink, 0.17) } else if hov_reset { with_alpha(pal.ink, 0.11) } else { with_alpha(pal.ink, 0.06) }
+    let st_reset = v.style(ui.Style { bg: .Some(reset_bg), radius: 17.0, border: .Some(pal.hairline), border_w: 0.8, scale: if dn_reset { 0.94 } else { 1.0 }, anchor_x: 0.5, anchor_y: 0.5 })
+    let st_time = v.style(ui.Style { font: ui.Font.sized(40.0, ui.FACE_SEMIBOLD), color: .Some(if done { ring_fill } else { pal.ink }) })
+    let st_tenths = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(pal.accent) })
+    let status = if done { "TIME'S UP" } else if t.running { if is_timer { "FOCUS TIMER" } else { "STOPWATCH" } }
+        else if is_timer { if t.remaining_ms < t.duration_ms { "PAUSED" } else { "FOCUS TIMER" } }
+        else { if t.accum_ms > 0u64 { "PAUSED" } else { "STOPWATCH" } }
+    let st_status = v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_SEMIBOLD), color: .Some(if done { ring_fill } else if t.running { pal.accent } else { pal.muted }) })
+    v.row("timer_page", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: PAGE_H }, gap: 0.0, align: .Start }) { mut v =>
+        v.col("tm_left", ui.Box { w: ui.Sizing.Fixed { pt: 238.0 }, h: ui.Sizing.Fixed { pt: PAGE_H }, gap: 0.0 }) { mut v =>
+            v.row("tm_modes", ui.Box { w: ui.Sizing.Fixed { pt: 238.0 }, h: ui.Sizing.Fixed { pt: 22.0 }, gap: 4.0, align: .Center }) { mut v =>
+                draw_seg_pill(mut v, "tm_timer", "Timer", 56.0, is_timer, g.hover_hit == Hit.TimerMode(0u64), pal)
+                draw_seg_pill(mut v, "tm_stop", "Stopwatch", 78.0, !is_timer, g.hover_hit == Hit.TimerMode(1u64), pal)
+            }
+            v.rect("tm_g1", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 3.0 } })
+            v.row("tm_time", ui.Box { w: ui.Sizing.Fixed { pt: 238.0 }, h: ui.Sizing.Fixed { pt: 50.0 }, gap: 2.0, align: .End }) { mut v =>
+                v.text_box("tm_mmss", fmt_mmss(ms), ui.Sizing.Fixed { pt: 160.0 }, ui.Sizing.Fixed { pt: 50.0 }, st_time)
+                if !is_timer {
+                    v.col("tm_tenths_wrap", ui.Box { w: ui.Sizing.Fixed { pt: 38.0 }, h: ui.Sizing.Fixed { pt: 50.0 }, gap: 0.0, pad: ui.Insets { left: 0.0, top: 23.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.text_box("tm_tenths", std.text.join([".", stopwatch_tenths(ms)], ""), ui.Sizing.Fixed { pt: 38.0 }, ui.Sizing.Fixed { pt: 18.0 }, st_tenths)
+                    }
+                }
+            }
+            v.rect("tm_g2", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 3.0 } })
+            v.text_box("tm_status", status, ui.Sizing.Fixed { pt: 238.0 }, ui.Sizing.Fixed { pt: 15.0 }, st_status)
+            v.rect("tm_g3", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 5.0 } })
+            if is_timer {
+                v.row("tm_presets", ui.Box { w: ui.Sizing.Fixed { pt: 204.0 }, h: ui.Sizing.Fixed { pt: 20.0 }, gap: 4.0, align: .Center }) { mut v =>
+                    let pi = 0u64
+                    while pi < 4u64 {
+                        let sel = t.duration_ms == preset_ms(pi) && !t.running
+                        let hov = g.hover_hit == Hit.Preset(pi) && !t.running
+                        let bg = if sel { with_alpha(pal.accent, 0.34) } else if hov { pal.hover_soft } else { with_alpha(pal.ink, 0.04) }
+                        let st = v.style(ui.Style {
+                            bg: .Some(bg)
+                            radius: 10.0
+                            border: .Some(if sel { pal.accent } else { pal.accent_line })
+                            border_w: if sel { 1.0 } else { 0.0 }
+                        })
+                        let ink = if sel { pal.ink } else { pal.muted }
+                        let lbl = v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
+                        v.col("tm_pre_${pi}", ui.Box { w: ui.Sizing.Fixed { pt: 48.0 }, h: ui.Sizing.Fixed { pt: 20.0 }, gap: 0.0, style: st, justify: .Center, align: .Center }) { mut v =>
+                            v.text("tm_pre_lbl_${pi}", preset_label(pi), lbl)
+                        }
+                        pi += 1u64
+                    }
+                }
+            } else {
+                v.text_box("tm_stop_hint", "COUNTS UP · TENTHS", ui.Sizing.Fixed { pt: 238.0 }, ui.Sizing.Fixed { pt: 20.0 }, v.style(ui.Style { font: ui.Font.sized(8.5, ui.FACE_SEMIBOLD), color: .Some(pal.dim) }))
+            }
+        }
+        v.rect("tm_gap1", ui.Box { w: ui.Sizing.Fixed { pt: 14.0 }, h: ui.Sizing.Fixed { pt: 1.0 } })
+        v.col("tm_ring", ui.Box { w: ui.Sizing.Fixed { pt: 96.0 }, h: ui.Sizing.Fixed { pt: PAGE_H }, gap: 0.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.canvas_static("tm_ring_c", ui.Size { w: 96.0, h: 96.0 }, |mut c: ui.canvas.Ctx| {
+                paint_ring(mut c, 96.0, frac, pal.track, ring_fill, 6.0)
+                let drop_ink = if done { with_alpha(pal.accent, pulse) } else { with_alpha(pal.accent, 0.92) }
+                paint_drop(mut c, 38.0, 34.0, 20.0, drop_ink, with_alpha(pal.ink, 0.72))
+            })
+        }
+        v.rect("tm_gap2", ui.Box { w: ui.Sizing.Fixed { pt: 8.0 }, h: ui.Sizing.Fixed { pt: 1.0 } })
+        v.col("tm_ctrl", ui.Box { w: ui.Sizing.Fixed { pt: 86.0 }, h: ui.Sizing.Fixed { pt: PAGE_H }, gap: 0.0, pad: ui.Insets { left: 0.0, top: 22.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.row("tm_ctrl_row", ui.Box { w: ui.Sizing.Fixed { pt: 86.0 }, h: ui.Sizing.Fixed { pt: 68.0 }, gap: 8.0, align: .Center }) { mut v =>
+                v.col("tm_toggle", ui.Box { w: ui.Sizing.Fixed { pt: 44.0 }, h: ui.Sizing.Fixed { pt: 44.0 }, gap: 0.0, style: st_play }) { mut v =>
+                    v.canvas_static("tm_toggle_ic", ui.Size { w: 44.0, h: 44.0 }, |mut c: ui.canvas.Ctx| {
+                        paint_media_icon(mut c, if t.running { 3u8 } else { 2u8 }, 44.0, 44.0, with_alpha(pal.ink, 0.99))
+                    })
+                }
+                v.col("tm_reset", ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: 34.0 }, gap: 0.0, style: st_reset }) { mut v =>
+                    v.canvas_static("tm_reset_ic", ui.Size { w: 34.0, h: 34.0 }, |mut c: ui.canvas.Ctx| {
+                        paint_reset_icon(mut c, 34.0, 34.0, if dn_reset { pal.ink } else { with_alpha(pal.ink, 0.88) })
+                    })
+                }
+            }
+        }
+    }
+}
+
+// ---- Calendar page ------------------------------------------------------------------------
+
+fn draw_calendar_page(g: Gui, mut v: ui.View<Msg>, pal: Palette) {
+    let grid = calendar_grid(g.cal_y, g.cal_m)
+    let today = g.lt.days
+    let st_title = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center), color: .Some(pal.ink) })
+    let st_wd = v.style(ui.Style { font: ui.Font.aligned(8.5, ui.FACE_SEMIBOLD, .Center), color: .Some(pal.dim) })
+    let st_label = v.style(ui.Style { font: ui.Font.sized(8.0, ui.FACE_SEMIBOLD), color: .Some(pal.accent) })
+    let st_ag_count = v.style(ui.Style { font: ui.Font.aligned(7.5, ui.FACE_SEMIBOLD, .Right), color: .Some(pal.dim) })
+    let st_ag_row = v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_REGULAR), color: .Some(pal.ink) })
+    let st_ag_empty = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_MEDIUM), color: .Some(pal.muted) })
+    let st_ag_hint = v.style(ui.Style { font: ui.Font.sized(8.0, ui.FACE_REGULAR), color: .Some(pal.dim) })
+    let st_bigday = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_BOLD), color: .Some(pal.ink) })
+    let st_sel_wd = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+    let st_sel_mon = v.style(ui.Style { font: ui.Font.sized(8.5, ui.FACE_MEDIUM), color: .Some(pal.muted) })
+    // Days that carry at least one agenda entry get a small marker dot in their cell.
+    let ag_mark: [bool; 42] = [false; 42]
+    let gi = 0u64
+    while gi < g.agenda.len() {
+        let ad = g.agenda[gi].day
+        let gk = 0u64
+        while gk < 42u64 {
+            if grid.cells[gk].abs == ad { ag_mark[gk] = true }
+            gk += 1u64
+        }
+        gi += 1u64
+    }
+    let hov_prev = g.hover_hit == Hit.CalPrev
+    let dn_prev = g.press == Hit.CalPrev
+    let hov_next = g.hover_hit == Hit.CalNext
+    let dn_next = g.press == Hit.CalNext
+    let st_prev = v.style(ui.Style { bg: .Some(if dn_prev { with_alpha(pal.ink, 0.16) } else if hov_prev { with_alpha(pal.ink, 0.10) } else { with_alpha(pal.ink, 0.0) }), radius: 12.0 })
+    let st_next = v.style(ui.Style { bg: .Some(if dn_next { with_alpha(pal.ink, 0.16) } else if hov_next { with_alpha(pal.ink, 0.10) } else { with_alpha(pal.ink, 0.0) }), radius: 12.0 })
+    let ink_prev = if hov_prev || dn_prev { pal.ink } else { pal.muted }
+    let ink_next = if hov_next || dn_next { pal.ink } else { pal.muted }
+    let sd = civil_from_days(g.cal_sel)
+    let sw = wday_monday(g.cal_sel)
+    let (iy2, wk2) = iso_week(sd.y, sd.m, sd.d)
+    let sel_mon = std.text.join([month_name(sd.m), " ", std.text.show(sd.y), " · W", std.text.show(wk2)], "")
+    let st_card = v.style(ui.Style {
+        bg: .Some(pal.shelf_card)
+        border: .Some(pal.hairline)
+        border_w: 0.8
+        radius: 18.0
+        pad: ui.Insets.all(12.0)
+    })
+    v.row("cal_page", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: PAGE_H }, gap: 16.0, align: .Start }) { mut v =>
+        v.col("cal_left", ui.Box { w: ui.Sizing.Fixed { pt: CAL_W }, h: ui.Sizing.Fixed { pt: PAGE_H }, gap: 0.0 }) { mut v =>
+            v.row("cal_head", ui.Box { w: ui.Sizing.Fixed { pt: CAL_W }, h: ui.Sizing.Fixed { pt: 24.0 }, gap: 0.0, align: .Center }) { mut v =>
+                v.col("cal_prev_w", ui.Box { w: ui.Sizing.Fixed { pt: 24.0 }, h: ui.Sizing.Fixed { pt: 24.0 }, gap: 0.0, style: st_prev }) { mut v =>
+                    v.canvas_static("cal_prev_ic", ui.Size { w: 24.0, h: 24.0 }, |mut c: ui.canvas.Ctx| {
+                        paint_chevron(mut c, true, ink_prev)
+                    })
+                }
+                v.text_box("cal_title", month_title(g.cal_y, g.cal_m), ui.Sizing.Fixed { pt: 200.0 }, ui.Sizing.Fixed { pt: 24.0 }, st_title)
+                v.col("cal_next_w", ui.Box { w: ui.Sizing.Fixed { pt: 24.0 }, h: ui.Sizing.Fixed { pt: 24.0 }, gap: 0.0, style: st_next }) { mut v =>
+                    v.canvas_static("cal_next_ic", ui.Size { w: 24.0, h: 24.0 }, |mut c: ui.canvas.Ctx| {
+                        paint_chevron(mut c, false, ink_next)
+                    })
+                }
+            }
+            v.rect("cal_g1", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 2.0 } })
+            v.row("cal_wd", ui.Box { w: ui.Sizing.Fixed { pt: CAL_W }, h: ui.Sizing.Fixed { pt: 14.0 }, gap: 0.0, pad: ui.Insets { left: 5.0, top: 0.0, right: 5.0, bottom: 0.0 } }) { mut v =>
+                let wd = 0u64
+                while wd < 7u64 {
+                    v.text_box("cal_wd_${wd}", weekday_initial(wd.to_i64()), ui.Sizing.Fixed { pt: 34.0 }, ui.Sizing.Fixed { pt: 14.0 }, st_wd)
+                    wd += 1u64
+                }
+            }
+            let r = 0u64
+            while r < 6u64 {
+                v.row("cal_wk_${r}", ui.Box { w: ui.Sizing.Fixed { pt: CAL_W }, h: ui.Sizing.Fixed { pt: CAL_ROW_H }, gap: 0.0, pad: ui.Insets { left: 5.0, top: 0.0, right: 5.0, bottom: 0.0 } }) { mut v =>
+                    let cidx = 0u64
+                    while cidx < 7u64 {
+                        let ci = r * 7u64 + cidx
+                        let cell = grid.cells[ci]
+                        let is_today = cell.abs == today
+                        let is_sel = cell.abs == g.cal_sel
+                        let hov = g.spring.pos >= 0.85 && g.hover_hit == Hit.CalDay(ci)
+                        let bg = if is_today { pal.accent } else if is_sel { pal.accent_soft } else if hov { with_alpha(pal.ink, 0.10) } else { with_alpha(pal.ink, 0.0) }
+                        let ring = is_sel && !is_today
+                        let dot_st = v.style(ui.Style {
+                            bg: .Some(bg)
+                            radius: 6.5
+                            border: .Some(pal.accent)
+                            border_w: if ring { 1.0 } else { 0.0 }
+                        })
+                        let ink = if is_today { with_alpha(pal.ink, 0.99) } else if is_sel { pal.ink } else if cell.in_month { pal.ink } else { pal.dim }
+                        let face = if is_today || is_sel { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+                        let day_st = v.style(ui.Style { font: ui.Font.aligned(9.5, face, .Center), color: .Some(ink) })
+                        let has_ag = ag_mark[ci]
+                        v.zstack_box(ui.Box { w: ui.Sizing.Fixed { pt: 34.0 }, h: ui.Sizing.Fixed { pt: CAL_ROW_H } }, |mut v| {
+                            v.row("cal_cell_${ci}", ui.Box { w: .Fill, h: .Fill, gap: 0.0, justify: .Center, align: .Center }) { mut v =>
+                                v.col("cal_dot_${ci}", ui.Box { w: ui.Sizing.Fixed { pt: 13.0 }, h: ui.Sizing.Fixed { pt: 13.0 }, gap: 0.0, justify: .Center, align: .Center, style: dot_st }) { mut v =>
+                                    v.text_box("cal_num_${ci}", std.text.show(cell.d), ui.Sizing.Fixed { pt: 13.0 }, ui.Sizing.Fixed { pt: 13.0 }, day_st)
+                                }
+                            }
+                            if has_ag {
+                                let mark_ink = if is_today { with_alpha(pal.ink, 0.92) } else { pal.accent }
+                                v.col("cal_agm_${ci}", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets { left: 25.5, top: 1.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                                    v.canvas_static("cal_agdot_${ci}", ui.Size { w: 4.0, h: 4.0 }, |mut c: ui.canvas.Ctx| {
+                                        fill_circle(mut c, 2.0, 2.0, 1.4, mark_ink, 6u32)
+                                    })
+                                }
+                            }
+                        })
+                        cidx += 1u64
+                    }
+                }
+                r += 1u64
+            }
+        }
+        v.col("cal_card", ui.Box { w: ui.Sizing.Fixed { pt: CAL_CARD_W }, h: ui.Sizing.Fixed { pt: PAGE_H }, gap: 0.0, style: st_card }) { mut v =>
+            let count_day = agenda_count_day(g.agenda.clone(), g.cal_sel)
+            // Selected day header: big day number + weekday and month/week.
+            v.row("cal_top", ui.Box { w: ui.Sizing.Fixed { pt: 184.0 }, h: ui.Sizing.Fixed { pt: 32.0 }, gap: 6.0, align: .Center }) { mut v =>
+                v.text_box("cal_sel_day", std.text.show(sd.d), ui.Sizing.Fixed { pt: 46.0 }, ui.Sizing.Fixed { pt: 32.0 }, st_bigday)
+                v.col("cal_top_txt", ui.Box { w: ui.Sizing.Fixed { pt: 132.0 }, h: ui.Sizing.Fixed { pt: 32.0 }, gap: 0.0, justify: .Center }) { mut v =>
+                    v.text_box("cal_sel_wd", weekday_name(sw), ui.Sizing.Fixed { pt: 132.0 }, ui.Sizing.Fixed { pt: 16.0 }, st_sel_wd)
+                    v.text_box("cal_sel_mon", sel_mon, ui.Sizing.Fixed { pt: 132.0 }, ui.Sizing.Fixed { pt: 13.0 }, st_sel_mon)
+                }
+            }
+            v.rect("cal_sg1", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 2.0 } })
+            let st_rule = v.style(ui.Style { bg: .Some(pal.hairline), radius: 0.5 })
+            v.rect("cal_rule", ui.Box { w: ui.Sizing.Fixed { pt: 184.0 }, h: ui.Sizing.Fixed { pt: 1.0 }, style: st_rule })
+            v.rect("cal_sg2", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 3.0 } })
+            v.row("cal_ag_head", ui.Box { w: ui.Sizing.Fixed { pt: 184.0 }, h: ui.Sizing.Fixed { pt: 12.0 }, gap: 0.0, align: .Center }) { mut v =>
+                v.text_box("cal_sel_label", "AGENDA", ui.Sizing.Fixed { pt: 110.0 }, ui.Sizing.Fixed { pt: 12.0 }, st_label)
+                v.space()
+                if count_day > 0u64 {
+                    let cnt = std.text.join([std.text.show(count_day), if count_day == 1u64 { " ENTRY" } else { " ENTRIES" }], "")
+                    v.text_box("cal_ag_count", cnt, ui.Sizing.Fixed { pt: 70.0 }, ui.Sizing.Fixed { pt: 12.0 }, st_ag_count)
+                }
+            }
+            v.rect("cal_sg3", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 2.0 } })
+            if count_day == 0u64 {
+                v.text_box("cal_ag_empty", "No entries", ui.Sizing.Fixed { pt: 184.0 }, ui.Sizing.Fixed { pt: 15.0 }, st_ag_empty)
+                v.text_box("cal_ag_hint", "Add lines to agenda.txt", ui.Sizing.Fixed { pt: 184.0 }, ui.Sizing.Fixed { pt: 12.0 }, st_ag_hint)
+            } else {
+                let shown = 0u64
+                let ai = 0u64
+                while ai < g.agenda.len() && shown < 3u64 {
+                    if g.agenda[ai].day == g.cal_sel {
+                        let amin = g.agenda[ai].minutes
+                        let atxt = truncate_name(g.agenda[ai].text.clone(), 26u64)
+                        let st_at = v.style(ui.Style { font: ui.Font.sized(if amin < 0i32 { 7.5 } else { 8.5 }, ui.FACE_SEMIBOLD), color: .Some(pal.accent) })
+                        v.row("cal_ag_row_${shown}", ui.Box { w: ui.Sizing.Fixed { pt: 184.0 }, h: ui.Sizing.Fixed { pt: 13.0 }, gap: 4.0, align: .Center }) { mut v =>
+                            v.text_box("cal_ag_t_${shown}", fmt_agenda_time(amin), ui.Sizing.Fixed { pt: 38.0 }, ui.Sizing.Fixed { pt: 13.0 }, st_at)
+                            v.text_box("cal_ag_x_${shown}", atxt, ui.Sizing.Fixed { pt: 142.0 }, ui.Sizing.Fixed { pt: 13.0 }, st_ag_row)
+                        }
+                        shown += 1u64
+                    }
+                    ai += 1u64
+                }
+            }
+        }
+    }
+}
+
+// ---- Shelf page ---------------------------------------------------------------------------
+
+fn draw_shelf_page(g: Gui, mut v: ui.View<Msg>, pal: Palette) {
+    let n = g.shelf_items.len()
+    let hov_clear = g.hover_hit == Hit.ShelfClear
+    v.col("shelf_page", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: PAGE_H }, gap: 0.0 }) { mut v =>
+        v.row("shelf_head", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 16.0 }, gap: 0.0, align: .Center }) { mut v =>
+            v.text_box("shelf_title", "FILE SHELF", ui.Sizing.Fixed { pt: 120.0 }, ui.Sizing.Fixed { pt: 16.0 }, v.style(ui.Style { font: ui.Font.sized(8.5, ui.FACE_SEMIBOLD), color: .Some(pal.accent) }))
+            v.space()
+            if n > 0u64 {
+                let st_clr = v.style(ui.Style { bg: .Some(if hov_clear { pal.hover_soft } else { with_alpha(pal.ink, 0.0) }), radius: 8.0 })
+                let lbl = v.style(ui.Style { font: ui.Font.sized(8.5, ui.FACE_SEMIBOLD), color: .Some(if hov_clear { pal.ink } else { pal.muted }) })
+                v.col("shelf_clear", ui.Box { w: ui.Sizing.Fixed { pt: 68.0 }, h: ui.Sizing.Fixed { pt: 16.0 }, gap: 0.0, style: st_clr, justify: .Center, align: .Center }) { mut v =>
+                    v.text("shelf_clear_lbl", "Clear all", lbl)
+                }
+            } else {
+                v.text_box("shelf_count_empty", "DROP FILES ON THE NOTCH", ui.Sizing.Fixed { pt: 200.0 }, ui.Sizing.Fixed { pt: 16.0 }, v.style(ui.Style { font: ui.Font.aligned(8.0, ui.FACE_SEMIBOLD, .Right), color: .Some(pal.dim) }))
+            }
+        }
+        v.rect("shelf_g0", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 4.0 } })
+        if n == 0u64 {
+            v.col("shelf_empty", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 92.0 }, gap: 3.0, justify: .Center, align: .Center }) { mut v =>
+                v.canvas_static("shelf_empty_drop", ui.Size { w: 22.0, h: 22.0 }, |mut c: ui.canvas.Ctx| {
+                    paint_drop(mut c, 0.0, 0.0, 22.0, with_alpha(pal.accent, 0.9), with_alpha(pal.ink, 0.7))
+                })
+                v.text("shelf_empty_t", "Drop files here", v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(pal.ink) }))
+                v.text("shelf_empty_s", "Drag files onto the notch while it is open — click to open, × to remove", v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_REGULAR), color: .Some(pal.muted) }))
+            }
+        } else {
+            let rowi = 0u64
+            while rowi < 2u64 {
+                if rowi == 1u64 { v.rect("shelf_vgap", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 6.0 } }) }
+                v.row("shelf_row_${rowi}", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 42.0 }, gap: 8.0, align: .Start }) { mut v =>
+                    let col = 0u64
+                    while col < 3u64 {
+                        let idx = rowi * 3u64 + col
+                        if idx < n {
+                            let path = g.shelf_items[idx].clone()
+                            let name = truncate_name(file_display_name(path.clone()), 15u64)
+                            let hov_open = g.hover_hit == Hit.ShelfOpen(idx)
+                            let hov_rm = g.hover_hit == Hit.ShelfRemove(idx)
+                            let st_c = v.style(ui.Style {
+                                bg: .Some(if hov_open { with_alpha(pal.ink, 0.06) } else { pal.shelf_card })
+                                border: .Some(if hov_open { pal.accent_line } else { pal.hairline })
+                                border_w: 0.8
+                                radius: 12.0
+                                pad: ui.Insets { left: 9.0, top: 0.0, right: 4.0, bottom: 0.0 }
+                            })
+                            v.col("shelf_card_${idx}", ui.Box { w: ui.Sizing.Fixed { pt: 150.0 }, h: ui.Sizing.Fixed { pt: 42.0 }, gap: 0.0, style: st_c, justify: .Center }) { mut v =>
+                                v.row("shelf_card_row_${idx}", ui.Box { w: .Fill, h: .Fill, gap: 7.0, align: .Center }) { mut v =>
+                                    v.canvas_static("shelf_file_ic_${idx}", ui.Size { w: 16.0, h: 16.0 }, |mut c: ui.canvas.Ctx| {
+                                        paint_file_icon(mut c, if hov_open { pal.accent } else { pal.muted })
+                                    })
+                                    v.col("shelf_name_col_${idx}", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                                        v.text("shelf_name_${idx}", name, v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_MEDIUM), color: .Some(pal.ink) }))
+                                        v.text("shelf_sub_${idx}", "Click to open", v.style(ui.Style { font: ui.Font.sized(8.0, ui.FACE_REGULAR), color: .Some(pal.dim) }))
+                                    }
+                                    let st_x = v.style(ui.Style {
+                                        bg: .Some(if hov_rm { with_alpha(pal.ink, 0.16) } else { with_alpha(pal.ink, 0.0) })
+                                        radius: 11.0
+                                    })
+                                    v.col("shelf_rm_${idx}", ui.Box { w: ui.Sizing.Fixed { pt: 22.0 }, h: ui.Sizing.Fixed { pt: 22.0 }, gap: 0.0, style: st_x, justify: .Center, align: .Center }) { mut v =>
+                                        v.canvas_static("shelf_rm_ic_${idx}", ui.Size { w: 16.0, h: 16.0 }, |mut c: ui.canvas.Ctx| {
+                                            paint_x_icon(mut c, if hov_rm { pal.ink } else { pal.muted })
+                                        })
+                                    }
+                                }
+                            }
+                        } else {
+                            v.rect("shelf_ph_${idx}", ui.Box { w: ui.Sizing.Fixed { pt: 150.0 }, h: ui.Sizing.Fixed { pt: 42.0 } })
+                        }
+                        col += 1u64
+                    }
+                }
+                rowi += 1u64
+            }
+        }
+    }
+}
+
+// ---- Settings page ------------------------------------------------------------------------
+
+fn draw_switch(mut v: ui.View<Msg>, key: str, on: bool, pal: Palette) {
+    let bg = if on { pal.accent } else { with_alpha(pal.ink, 0.16) }
+    let st = v.style(ui.Style { bg: .Some(bg), radius: 9.0 })
+    v.row(key, ui.Box {
+        w: ui.Sizing.Fixed { pt: 34.0 }
+        h: ui.Sizing.Fixed { pt: 18.0 }
+        gap: 0.0
+        align: .Center
+        justify: if on { .End } else { .Start }
+        style: st
+        pad: ui.Insets.all(2.0)
+    }) { mut v =>
+        let knob = v.style(ui.Style { bg: .Some(if on { with_alpha(pal.ink, 0.98) } else { with_alpha(pal.ink, 0.72) }), radius: 7.0 })
+        v.rect("${key}_knob", ui.Box { w: ui.Sizing.Fixed { pt: 14.0 }, h: ui.Sizing.Fixed { pt: 14.0 }, style: knob })
+    }
+}
+
+fn draw_settings_card(mut v: ui.View<Msg>, i: u64, title: str, desc: str, on: bool, hovered: bool, pal: Palette) {
+    let st = v.style(ui.Style {
+        bg: .Some(if hovered { pal.hover_soft } else { pal.shelf_card })
+        border: .Some(if hovered { pal.accent_line } else { pal.hairline })
+        border_w: 0.8
+        radius: 13.0
+        pad: ui.Insets { left: 11.0, top: 0.0, right: 9.0, bottom: 0.0 }
+    })
+    v.col("set_row_${i}", ui.Box { w: ui.Sizing.Fixed { pt: 232.0 }, h: ui.Sizing.Fixed { pt: 30.0 }, gap: 0.0, style: st, justify: .Center }) { mut v =>
+        v.row("set_in_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.col("set_txt_${i}", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                v.text("set_title_${i}", title, v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) }))
+                v.text("set_desc_${i}", desc, v.style(ui.Style { font: ui.Font.sized(7.8, ui.FACE_REGULAR), color: .Some(pal.muted) }))
+            }
+            draw_switch(mut v, "set_sw_${i}", on, pal)
+        }
+    }
+}
+
+fn draw_settings_card_named(mut v: ui.View<Msg>, g: Gui, i: u64, pal: Palette) {
+    // Reading order matches settings_row_rect / hit_test: 0 theme, 1 chime, 2 drips, 3 shelf,
+    // 4 agenda reminders, 5 start with Windows.
+    if i == 0u64 { draw_settings_card(mut v, i, "Blood theme", "Oxblood lacquer or classic black", g.theme == 0u8, g.hover_hit == Hit.SetTheme, pal) }
+    else if i == 1u64 { draw_settings_card(mut v, i, "Timer chime", "Play a chime when time is up", g.chime, g.hover_hit == Hit.SetChime, pal) }
+    else if i == 2u64 { draw_settings_card(mut v, i, "Blood drips", "Drops on open and page switch", g.drips, g.hover_hit == Hit.SetDrips, pal) }
+    else if i == 3u64 { draw_settings_card(mut v, i, "File shelf", "Drag files onto the notch", g.shelf, g.hover_hit == Hit.SetShelf, pal) }
+    else if i == 4u64 { draw_settings_card(mut v, i, "Agenda reminders", "Chime for agenda.txt entries", g.agenda_on, g.hover_hit == Hit.SetAgenda, pal) }
+    else { draw_settings_card(mut v, i, "Start with Windows", "Launch Bloodnotch when you sign in", g.autostart, g.hover_hit == Hit.SetAutostart, pal) }
+}
+
+fn draw_settings_page(g: Gui, mut v: ui.View<Msg>, pal: Palette) {
+    v.col("set_page", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: PAGE_H }, gap: 0.0 }) { mut v =>
+        let hov_quit = g.hover_hit == Hit.Quit
+        let dn_quit = g.press == Hit.Quit
+        v.row("set_head", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 16.0 }, gap: 0.0, align: .Center }) { mut v =>
+            v.text_box("set_title_h", "SETTINGS", ui.Sizing.Fixed { pt: 120.0 }, ui.Sizing.Fixed { pt: 16.0 }, v.style(ui.Style { font: ui.Font.sized(8.5, ui.FACE_SEMIBOLD), color: .Some(pal.accent) }))
+            v.space()
+            v.text_box("set_ver", "BLOODNOTCH 0.2.0", ui.Sizing.Fixed { pt: 110.0 }, ui.Sizing.Fixed { pt: 16.0 }, v.style(ui.Style { font: ui.Font.aligned(8.0, ui.FACE_SEMIBOLD, .Right), color: .Some(pal.dim) }))
+            v.rect("set_quit_gap", ui.Box { w: ui.Sizing.Fixed { pt: 6.0 }, h: ui.Sizing.Fixed { pt: 1.0 } })
+            let qbg = if dn_quit { with_alpha(pal.accent, 0.34) } else if hov_quit { pal.accent_soft } else { with_alpha(pal.ink, 0.05) }
+            let qst = v.style(ui.Style {
+                bg: .Some(qbg)
+                radius: 8.0
+                border: .Some(if hov_quit || dn_quit { pal.accent } else { pal.hairline })
+                border_w: 0.8
+            })
+            let qlbl = v.style(ui.Style { font: ui.Font.sized(8.5, ui.FACE_SEMIBOLD), color: .Some(if hov_quit || dn_quit { pal.ink } else { pal.muted }) })
+            v.col("set_quit", ui.Box { w: ui.Sizing.Fixed { pt: 44.0 }, h: ui.Sizing.Fixed { pt: 16.0 }, gap: 0.0, style: qst, justify: .Center, align: .Center }) { mut v =>
+                v.text("set_quit_lbl", "Quit", qlbl)
+            }
+        }
+        v.rect("set_g0", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 6.0 } })
+        // 2 x 3 grid of switch cards: (theme, chime) / (drips, shelf) / (agenda, autostart).
+        let r = 0u64
+        while r < 3u64 {
+            if r > 0u64 { v.rect("set_rg_${r}", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: ui.Sizing.Fixed { pt: 3.0 } }) }
+            v.row("set_grid_${r}", ui.Box { w: ui.Sizing.Fixed { pt: 472.0 }, h: ui.Sizing.Fixed { pt: 30.0 }, gap: 8.0, align: .Start }) { mut v =>
+                let c = 0u64
+                while c < 2u64 {
+                    draw_settings_card_named(mut v, g, r * 2u64 + c, pal)
+                    c += 1u64
+                }
+            }
+            r += 1u64
+        }
+    }
+}
+
+// ---- Tab bar ------------------------------------------------------------------------------
+
+fn draw_tab_bar(g: Gui, mut v: ui.View<Msg>, pal: Palette) {
+    let active_idx = Page.index(g.page)
+    v.row("tabbar", ui.Box {
+        w: ui.Sizing.Fixed { pt: EXPANDED_W }
+        h: ui.Sizing.Fixed { pt: TAB_H }
+        gap: 0.0
+        align: .Center
+        pad: ui.Insets { left: COL_X, top: 0.0, right: COL_X, bottom: 0.0 }
+    }) { mut v =>
+        // Brand drop = Settings button.
+        let act_brand = g.page == Page.Settings
+        let hov_brand = g.hover_hit == Hit.Settings
+        let dn_brand = g.press == Hit.Settings
+        let bg_brand = if act_brand { pal.accent_soft } else if dn_brand { with_alpha(pal.ink, 0.15) } else if hov_brand { pal.hover_soft } else { with_alpha(pal.ink, 0.0) }
+        let st_brand = v.style(ui.Style {
+            bg: .Some(bg_brand)
+            radius: 12.0
+            border: .Some(pal.accent_line)
+            border_w: if act_brand { 0.8 } else { 0.0 }
+        })
+        v.col("brand", ui.Box { w: ui.Sizing.Fixed { pt: 24.0 }, h: ui.Sizing.Fixed { pt: 24.0 }, gap: 0.0, style: st_brand, justify: .Center, align: .Center }) { mut v =>
+            v.canvas_static("brand_drop", ui.Size { w: 14.0, h: 14.0 }, |mut c: ui.canvas.Ctx| {
+                paint_drop(mut c, 0.0, 0.0, 14.0, pal.accent, with_alpha(pal.ink, 0.72))
+            })
+        }
+        v.rect("tab_gap0", ui.Box { w: ui.Sizing.Fixed { pt: 8.0 }, h: ui.Sizing.Fixed { pt: 1.0 } })
+        v.zstack_box(ui.Box { w: ui.Sizing.Fixed { pt: 378.0 }, h: ui.Sizing.Fixed { pt: TAB_H } }, |mut v| {
+            let ind_x: f32 = current_tab_x(g)
+            let ind_op: f32 = if active_idx < TAB_COUNT { 1.0 } else { 0.0 }
+            if ind_op > 0.01 && ind_x >= TAB_X0 - 2.0 {
+                let ind_w = if active_idx < TAB_COUNT { tab_w(active_idx) } else { 70.0 }
+                let pill = v.style(ui.Style {
+                    bg: .Some(pal.accent_soft)
+                    radius: 15.0
+                    border: .Some(pal.accent_line)
+                    border_w: 0.8
+                    opacity: ind_op
+                })
+                v.col("ind_wrap", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets { left: maxf(0.0, ind_x - TAB_X0), top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.rect("ind_pill", ui.Box { w: ui.Sizing.Fixed { pt: ind_w }, h: ui.Sizing.Fixed { pt: TAB_H }, style: pill })
+                }
+            }
+            v.row("tab_items", ui.Box { w: .Fill, h: .Fill, gap: TAB_GAP, align: .Center }) { mut v =>
+                let i = 0u64
+                while i < TAB_COUNT {
+                    let pg = page_from_index(i)
+                    let active = pg == g.page
+                    let hov = g.hover_hit == Hit.Tab(i)
+                    let dn = g.press == Hit.Tab(i)
+                    let tbg = if active { with_alpha(pal.ink, 0.0) } else if dn { with_alpha(pal.ink, 0.16) } else if hov { pal.hover_soft } else { with_alpha(pal.ink, 0.0) }
+                    let pill_st = v.style(ui.Style { bg: .Some(tbg), radius: 15.0 })
+                    let ink = if active || hov { pal.ink } else { pal.muted }
+                    let ic = if active { pal.accent } else if hov { pal.ink } else { pal.muted }
+                    let lbl = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(ink) })
+                    v.col("tab_${i}", ui.Box { w: ui.Sizing.Fixed { pt: tab_w(i) }, h: ui.Sizing.Fixed { pt: TAB_H }, gap: 0.0, style: pill_st, justify: .Center, align: .Center }) { mut v =>
+                        v.row("tab_in_${i}", ui.Box { w: .Fill, h: .Fill, gap: 5.0, justify: .Center, align: .Center }) { mut v =>
+                            v.canvas_static("tab_ic_${i}", ui.Size { w: 16.0, h: 16.0 }, |mut c: ui.canvas.Ctx| {
+                                paint_tab_icon(mut c, i, ic)
+                            })
+                            v.text("tab_lbl_${i}", pg.label(), lbl)
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        })
+        v.rect("tab_gap1", ui.Box { w: ui.Sizing.Fixed { pt: 6.0 }, h: ui.Sizing.Fixed { pt: 1.0 } })
+        if g.shelf {
+            let act_shelf = g.page == Page.Shelf
+            let hov_shelf = g.hover_hit == Hit.Shelf
+            let dn_shelf = g.press == Hit.Shelf
+            let bg_shelf = if act_shelf { pal.accent_soft } else if dn_shelf { with_alpha(pal.ink, 0.15) } else if hov_shelf { pal.hover_soft } else { with_alpha(pal.ink, 0.0) }
+            let st_shelf = v.style(ui.Style {
+                bg: .Some(bg_shelf)
+                radius: 12.0
+                border: .Some(pal.accent_line)
+                border_w: if act_shelf { 0.8 } else { 0.0 }
+            })
+            let ic_shelf = if act_shelf { pal.accent } else if hov_shelf { pal.ink } else { pal.muted }
+            v.col("shelf_btn", ui.Box { w: ui.Sizing.Fixed { pt: 24.0 }, h: ui.Sizing.Fixed { pt: 24.0 }, gap: 0.0, style: st_shelf, justify: .Center, align: .Center }) { mut v =>
+                v.canvas_static("shelf_btn_ic", ui.Size { w: 24.0, h: 24.0 }, |mut c: ui.canvas.Ctx| {
+                    paint_tray_icon(mut c, ic_shelf)
+                })
+            }
+        } else {
+            v.rect("shelf_btn_ph", ui.Box { w: ui.Sizing.Fixed { pt: 24.0 }, h: ui.Sizing.Fixed { pt: 1.0 } })
+        }
+        v.rect("tab_gap2", ui.Box { w: ui.Sizing.Fixed { pt: 4.0 }, h: ui.Sizing.Fixed { pt: 1.0 } })
+        let hov_pin = g.hover_hit == Hit.Pin
+        let dn_pin = g.press == Hit.Pin
+        let bg_pin = if dn_pin { with_alpha(pal.ink, 0.15) } else if hov_pin { pal.hover_soft } else { with_alpha(pal.ink, 0.0) }
+        let st_pin = v.style(ui.Style { bg: .Some(bg_pin), radius: 12.0 })
+        v.col("pin_w", ui.Box { w: ui.Sizing.Fixed { pt: 24.0 }, h: ui.Sizing.Fixed { pt: 24.0 }, gap: 0.0, style: st_pin, justify: .Center, align: .Center }) { mut v =>
+            v.canvas_static("pin_dot", ui.Size { w: 10.0, h: 10.0 }, |mut c: ui.canvas.Ctx| {
+                paint_pin(mut c, g.pinned, pal)
+            })
+        }
+    }
+}
+
+// ---- Headless snapshot renderer -----------------------------------------------------------
+
+fn preview_base(page: Page, p: f32) -> Gui {
+    let g = Gui {}
+    g.preview_bg = true
+    g.frame_w = PREVIEW_W
+    g.frame_h = PREVIEW_H
+    g.page = page
+    g.page_anim = PageAnim { t: 1.0 }
+    g.page_dir = 1i32
+    if Page.index(page) < TAB_COUNT {
+        g.tab_from_x = tab_rect(Page.index(page)).x
+        g.tab_to_x = tab_rect(Page.index(page)).x
+        g.tab_anim_t = 1.0
+    }
+    g.spring = Spring { pos: p, vel: 0.0, target: p }
+    g.win_big = p > 0.5
+    g.playing = page == Page.Media && p > 0.5
+    g.now_ms = 1300u64
+    g.secs = days_from_civil(2026i64, 12i64, 29i64) * 86400i64 + 14i64 * 3600i64 + 7i64 * 60i64 + 32i64
+    g.lt = local_from_secs(g.secs)
+    g.have_time = true
+    g.cal_y = 2026i64
+    g.cal_m = 12i64
+    g.cal_sel = days_from_civil(2026i64, 12i64, 29i64)
+    g.cal_init = true
+    g.stats = SysSnapshot {
+        has_battery: true
+        charging: true
+        on_ac: true
+        battery: 0.82
+        cpu: 23.4
+        mem_frac: 0.47
+        mem_used_gb: 7.6
+        mem_total_gb: 16.2
+        uptime_s: 12240u64
+    }
+    g.cpu_disp = 23.4
+    g.mem_disp = 47.0
+    g.bat_disp = 82.0
+    g.stats_fresh = true
+    if page == Page.Timer {
+        g.timer = TimerState { mode: 0u8, running: true, done: false, duration_ms: 1500000u64, remaining_ms: 930000u64, accum_ms: 0u64, end_ms: g.now_ms + 930000u64 }
+    }
+    if page == Page.Shelf {
+        g.shelf_items.push("C:\\Users\\demo\\Documents\\Quarterly plan.pdf")
+        g.shelf_items.push("C:\\Users\\demo\\Pictures\\rooftop-sunset-final.png")
+        g.shelf_items.push("C:\\Users\\demo\\Downloads\\notes.txt")
+    }
+    // Sample agenda around the preview date (2026-12-29): three entries today, one on the 31st.
+    let pday = days_from_civil(2026i64, 12i64, 29i64)
+    g.agenda.push(AgendaItem { day: pday, minutes: 870i32, text: "Dentist appointment" })
+    g.agenda.push(AgendaItem { day: pday, minutes: 570i32, text: "Standup with design" })
+    g.agenda.push(AgendaItem { day: pday, minutes: -1i32, text: "Pay rent" })
+    g.agenda.push(AgendaItem { day: pday + 2i64, minutes: 1080i32, text: "Gym session" })
+    g.agenda_days = pday
+    g
+}
+
+pub fn preview_state(page: Page, p: f32) -> Gui {
+    preview_base(page, p)
+}
+
+fn snap_one(dir: str, name: str, g: Gui) -> bool needs { ui.WindowHost } {
+    let w = ui.Scene.open_in<Msg>(1u64, 256u64, g.frame_w, g.frame_h)
+    let sh = ui.Window.open(g.frame_w, g.frame_h, "Bloodnotch Snapshot", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() { return false }
+    let i = 0u64
+    while i < 3u64 {
+        w.invalidate()
+        let k = w.step_host_with(g, mut sh, preview_draw)
+        let _ = sh.present_offscreen(mut w, k, true)
+        i += 1u64
+    }
+    let path = std.text.join([dir.clone(), "\\", name.clone(), ".png"], "")
+    let ok = sh.screenshot(path)
+    sh.close()
+    ok
+}
+
+// Builds the full snapshot matrix. Returns the number of failed renders.
+fn render_snapshots(dir: str) -> u64 needs { ui.WindowHost } {
+    let fails = 0u64
+    // Collapsed notch, pure (no battery activity so the idle wordmark shows).
+    let g_col = preview_state(Page.Media, 0.0)
+    g_col.playing = false
+    g_col.stats.charging = false
+    g_col.stats.on_ac = false
+    if !snap_one(dir.clone(), "collapsed", g_col) { fails += 1u64 }
+    // Collapsed notch with a running timer as compact live activity.
+    let g_ct = preview_state(Page.Media, 0.0)
+    g_ct.playing = false
+    g_ct.timer = TimerState { mode: 0u8, running: true, done: false, duration_ms: 1500000u64, remaining_ms: 930000u64, accum_ms: 0u64, end_ms: g_ct.now_ms + 930000u64 }
+    if !snap_one(dir.clone(), "collapsed_timer", g_ct) { fails += 1u64 }
+    // Collapsed notch while charging (82 %): battery glyph + bolt + percent.
+    let g_cb = preview_state(Page.Media, 0.0)
+    g_cb.playing = false
+    g_cb.stats.charging = true
+    g_cb.stats.on_ac = true
+    g_cb.stats.battery = 0.82
+    g_cb.bat_disp = 82.0
+    if !snap_one(dir.clone(), "collapsed_battery", g_cb) { fails += 1u64 }
+    // Collapsed notch with a fired agenda reminder (bell + "14:30 Dentist").
+    let g_cr = preview_state(Page.Media, 0.0)
+    g_cr.playing = false
+    g_cr.stats.charging = false
+    g_cr.stats.on_ac = false
+    g_cr.stats.battery = 0.64
+    g_cr.bat_disp = 64.0
+    g_cr.reminder_text = reminder_label(870i32, "Dentist appointment", 18u64)
+    g_cr.reminder_until_ms = g_cr.now_ms + 45000u64
+    if !snap_one(dir.clone(), "collapsed_reminder", g_cr) { fails += 1u64 }
+    // Mid-expansion morph (panel shape, content clipped/fading).
+    if !snap_one(dir.clone(), "mid_expand", preview_state(Page.Media, 0.72)) { fails += 1u64 }
+    if !snap_one(dir.clone(), "mid_reveal", preview_state(Page.Media, 0.94)) { fails += 1u64 }
+    if !snap_one(dir.clone(), "expanded_media", preview_state(Page.Media, 1.0)) { fails += 1u64 }
+    if !snap_one(dir.clone(), "expanded_clock", preview_state(Page.Clock, 1.0)) { fails += 1u64 }
+    if !snap_one(dir.clone(), "expanded_system", preview_state(Page.System, 1.0)) { fails += 1u64 }
+    if !snap_one(dir.clone(), "expanded_timer", preview_state(Page.Timer, 1.0)) { fails += 1u64 }
+    if !snap_one(dir.clone(), "expanded_calendar", preview_state(Page.Calendar, 1.0)) { fails += 1u64 }
+    if !snap_one(dir.clone(), "expanded_shelf", preview_state(Page.Shelf, 1.0)) { fails += 1u64 }
+    if !snap_one(dir.clone(), "expanded_settings", preview_state(Page.Settings, 1.0)) { fails += 1u64 }
+    // Blood falling below an open notch (0.43 s into an opening burst).
+    let g_dr = preview_state(Page.Media, 1.0)
+    g_dr.frame_h = PREVIEW_DRIP_H
+    g_dr.drip_kind = DRIP_OPEN
+    g_dr.drip_start_ms = g_dr.now_ms - 430u64
+    if !snap_one(dir.clone(), "drips_open", g_dr) { fails += 1u64 }
+    // Classic black theme (drips off).
+    let g_cl = preview_state(Page.Media, 1.0)
+    g_cl.theme = 1u8
+    g_cl.drips = false
+    if !snap_one(dir.clone(), "expanded_media_classic", g_cl) { fails += 1u64 }
+    fails
+}
+
+fn run_snapshots(dir: str) -> u8 needs { std.sys.Stdio, ui.WindowHost } {
+    let fails = render_snapshots(dir.clone())
+    if fails == 0u64 {
+        out_line("snapshots written to ${dir}")
+        0u8
+    } else {
+        out_line("snapshot failures: ${fails}")
+        3u8
+    }
+}
+
+// ---- Console output -----------------------------------------------------------------------
+
+fn out_line(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(std.text.join([text.clone(), "\n"], "")).view_of())? } catch { std.sys.IoError { .. } => () }
+}
+
+fn print_help() needs { std.sys.Stdio } {
+    out_line("Bloodnotch — a native macOS-style notch for Windows")
+    out_line("")
+    out_line("Usage: bloodnotch [options]")
+    out_line("  --snapshot <dir>       render PNG previews (headless) into <dir> and exit")
+    out_line("  --no-fullscreen-hide   keep the notch visible over fullscreen apps")
+    out_line("  --probe                print display, hotkeys, time, stats and drop-target info")
+    out_line("  --version              print the version and exit")
+    out_line("  --help                 show this help")
+    out_line("")
+    out_line("Hotkeys: Ctrl+Alt+N toggles the pinned notch, Ctrl+Alt+T starts/pauses the timer,")
+    out_line("         Ctrl+Alt+Q quits.")
+    out_line("Hover the notch to expand, click to pin, scroll or click tabs to switch pages.")
+    out_line("Drag files onto the notch to keep them on the shelf. Click the blood drop for settings.")
+}
+
+// ---- Interactive runtime ------------------------------------------------------------------
+
+fn run_gui(hide_fs: bool) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.WindowHost, WinSys } {
+    let w = ui.Scene.open_in<Msg>(1u64, 256u64, COLLAPSED_W, COLLAPSED_H)
+    w.prefer(.Instant)
+    let sh = ui.Window.open(COLLAPSED_W, COLLAPSED_H, "Bloodnotch", ui.tokens.Theme.Dark, ui.SurfaceMode.OverlayHud {})
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let g = Gui {}
+    // Load persisted settings (theme / drips / shelf / chime / agenda / autostart).
+    let st = load_settings()
+    g.theme = st.theme
+    g.drips = st.drips
+    g.shelf = st.shelf
+    g.shelf_on = st.shelf
+    g.chime = st.chime
+    g.agenda_on = st.agenda
+    // Autostart is whatever the HKCU Run value says right now (the installer may have set it),
+    // not just what settings.json remembers. Differences are synced back to settings.json.
+    g.autostart = autostart_enabled()
+    if g.autostart != st.autostart { g.settings_dirty = true }
+    g.hide_fullscreen = hide_fs
+    // Find the native window and install the file-drop subclass (enabled only when the shelf is on).
+    g.hwnd = find_window_by_title("Bloodnotch")
+    if g.hwnd != 0u64 {
+        install_drop_target(g.hwnd)
+        set_drop_enabled(g.hwnd, g.shelf)
+    }
+    refresh_display(mut sh, mut g)
+    center_window(mut sh, g, COLLAPSED_W)
+    g.now_ms = now_ms()
+    refresh_clock(mut g)
+    // Agenda entries (agenda.txt in the data folder) and the autostart Run value (re-asserted
+    // with the current executable path so a moved portable copy keeps working).
+    let _ = reload_agenda(mut g)
+    if g.autostart {
+        let _ = set_autostart(true)
+    }
+    sample_stats(mut g)
+    std.time.sleep(std.time.millis(120i64))
+    sample_stats(mut g)
+    g.last_stat_ms = now_ms()
+    g.last_fs_ms = g.last_stat_ms
+    g.last_disp_ms = g.last_stat_ms
+    g.last_clk_ms = g.last_stat_ms
+    g.last_frame_ns = std.sys.Clock.now()
+    g.last_tick100 = g.last_stat_ms / 100u64
+    let _ = sh.register_hotkey(HOTKEY_TOGGLE.to_u32(), VK_N, ui.Mods { cmd: true, opt: true })
+    let _ = sh.register_hotkey(HOTKEY_QUIT.to_u32(), VK_Q, ui.Mods { cmd: true, opt: true })
+    let _ = sh.register_hotkey(HOTKEY_TIMER.to_u32(), VK_T, ui.Mods { cmd: true, opt: true })
+    let dbg = match std.sys.Env.var("BLOODNOTCH_DEBUG") { .Some(_) => true, .None => false }
+    let stats_on = match std.sys.Env.var("BLOODNOTCH_STATS") { .Some(_) => true, .None => false }
+    if dbg { out_line("debug: loop start") }
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    while !w.quit && !g.quit {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+        let z = 0u64
+        while z < 32u64 {
+            into[z] = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+            z += 1u64
+        }
+        let still = sh.poll_inputs_with(16u64, mut into, mut w, mut g, ui.OutlineText {}, gui_draw, |mut gg: Gui, move msg: Msg, move cmds: ui.Cmds<Msg>| -> ui.Cmds<Msg> { gui_on(mut gg, move msg, cmds) })
+        if !still { break }
+        let now_ns = std.sys.Clock.now()
+        let t_ms = now_ns / 1_000_000u64
+        g.now_ms = t_ms
+        let dirty = false
+        // Raw input. EV_TICK (pacing) and unrelated host notifications never schedule a redraw.
+        let i = 0u64
+        while i < 32u64 {
+            let e = into[i]
+            if e.kind == 0u32 { break }
+            let k = e.kind
+            if k == ui.engine.EV_HOTKEY {
+                dirty = true
+                hotkey_event(mut g, e.a, t_ms)
+                if dbg { out_line(std.text.join(["hotkey id=", std.text.show(e.a), " pinned=", std.text.show(g.pinned), " hover=", std.text.show(g.hover), " ready=", std.text.show(g.hover_ready), " leave=", std.text.show(g.leave_at_ms), " now=", std.text.show(t_ms), " pos=", std.text.show(g.spring.pos)], "")) }
+            } else if k == ui.engine.EV_QUIT {
+                dirty = true
+                g.quit = true
+            } else if k == ui.engine.EV_MOVE || k == ui.engine.EV_DOWN || k == ui.engine.EV_UP || k == ui.engine.EV_SCROLL {
+                dirty = true
+                pointer_event(mut g, e)
+                if dbg { out_line(std.text.join(["ev kind=", std.text.show(e.kind), " a=", std.text.show(e.a), " b=", std.text.show(e.b), " -> hover=", std.text.show(g.hover), " ready=", std.text.show(g.hover_ready), " pinned=", std.text.show(g.pinned), " pos=", std.text.show(g.spring.pos), " page=", std.text.show(g.page)], "")) }
+            }
+            i += 1u64
+        }
+        // Media key injection requested by a click.
+        if g.send_vk != 0u16 {
+            let vk = g.send_vk
+            g.send_vk = 0u16
+            if !send_vk(vk) {
+                if vk == VK_MEDIA_PLAY_PAUSE { g.playing = !g.playing }
+            }
+        }
+        // Open a shelf file requested by a click.
+        if g.open_index >= 0i64 {
+            let oi = g.open_index.to_u64()
+            g.open_index = -1i64
+            if oi < g.shelf_items.len() {
+                let _ = shell_open(g.hwnd, g.shelf_items[oi].clone())
+            }
+        }
+        // Apply shelf on/off to the native drop target.
+        if g.shelf != g.shelf_on {
+            g.shelf_on = g.shelf
+            set_drop_enabled(g.hwnd, g.shelf)
+            if !g.shelf && g.page == Page.Shelf { switch_page(mut g, Page.Media, t_ms) }
+            dirty = true
+        }
+        // Apply the "Start with Windows" toggle (HKCU Run value) when it changed. A failed
+        // registry write flips the switch back so it never lies about the real state.
+        if g.autostart_dirty {
+            g.autostart_dirty = false
+            if !set_autostart(g.autostart) {
+                g.autostart = !g.autostart
+                g.settings_dirty = true
+                dirty = true
+            }
+        }
+        // Persist settings when a toggle changed.
+        if g.settings_dirty {
+            g.settings_dirty = false
+            save_settings(Settings { theme: g.theme, drips: g.drips, shelf: g.shelf, chime: g.chime, agenda: g.agenda_on, autostart: g.autostart })
+        }
+        // Pending file drops from WM_DROPFILES.
+        if g.shelf && g.hwnd != 0u64 {
+            let paths = take_dropped_paths(g.hwnd)
+            if paths.len() > 0u64 {
+                apply_dropped(mut g, paths, t_ms)
+                dirty = true
+            }
+        }
+        // Timer completion (starts a small spill if the notch is open and queues the chime).
+        if timer_tick(mut g.timer, t_ms) {
+            dirty = true
+            g.chime_pending = true
+            if g.drips && g.win_big {
+                start_drip(mut g, DRIP_PAGE, t_ms)
+            }
+        }
+        // Clock: cheap refresh every 100 ms; redraw on second changes when something visible ticks.
+        if t_ms >= g.last_clk_ms + 100u64 {
+            g.last_clk_ms = t_ms
+            let prev_secs = g.secs
+            refresh_clock(mut g)
+            if g.secs != prev_secs {
+                if g.win_big || g.timer.running || g.timer.done || g.playing {
+                    dirty = true
+                }
+                // Agenda reminders: fire timed entries whose minute just arrived.
+                if g.agenda_on {
+                    let due = agenda_due(g.agenda.clone(), prev_secs, g.secs)
+                    if due >= 0i64 {
+                        fire_reminder(mut g, due.to_u64(), t_ms)
+                        dirty = true
+                        if dbg { out_line(std.text.join(["debug: reminder fired ", g.reminder_text.clone()], "")) }
+                    }
+                }
+            }
+        }
+        // Agenda file: re-read at most every 2 s; changes (or a new day for today/tomorrow lines)
+        // refresh the calendar page and reminder schedule.
+        if t_ms >= g.last_agenda_ms + 2000u64 {
+            g.last_agenda_ms = t_ms
+            if reload_agenda(mut g) { dirty = true }
+        }
+        // Alert chime (timer finished or reminder due): one async PlaySoundW call.
+        if g.chime_pending {
+            g.chime_pending = false
+            if g.chime {
+                let played = play_alert()
+                if dbg { out_line(std.text.join(["debug: chime played=", std.text.show(played)], "")) }
+            } else if dbg {
+                out_line("debug: chime muted")
+            }
+        }
+        // 10 fps dirty ticks for stopwatch tenths while open, the completed-timer pulse, a fired
+        // agenda reminder, the low-battery pulse and the compact (collapsed) mini equalizer.
+        // Idle states stay at zero frames.
+        let ck = g.compact_kind()
+        let need10 = (g.timer.running && g.timer.mode == TIMER_MODE_STOPWATCH && g.win_big)
+            || g.timer.done || g.reminder_active() || (g.playing && g.spring.pos < 0.35)
+            || (ck == COMPACT_BATTERY && !g.stats.charging)
+        let t100 = t_ms / 100u64
+        if need10 {
+            if t100 != g.last_tick100 {
+                g.last_tick100 = t100
+                dirty = true
+            }
+        } else {
+            g.last_tick100 = t100
+        }
+        // Idle wordmark ripple + blood wave: 30 fps dirty ticks while the collapsed notch is idle
+        // (never while hidden by a fullscreen app, and no continuous frames from anim_needed).
+        let idle_brand = idle_brand_visible(g.spring.pos, ck != COMPACT_BRAND) && !g.hidden_fs
+        let t33 = t_ms / 33u64
+        if idle_brand {
+            if t33 != g.last_tick33 {
+                g.last_tick33 = t33
+                dirty = true
+            }
+        } else {
+            g.last_tick33 = t33
+        }
+        // Stats: one sample per second (even collapsed, so CPU deltas and the charging / low
+        // battery compact activity stay current).
+        if t_ms >= g.last_stat_ms + 1000u64 {
+            g.last_stat_ms = t_ms
+            let ck_before = g.compact_kind()
+            sample_stats(mut g)
+            let ck_after = g.compact_kind()
+            if g.win_big || ck_before == COMPACT_BATTERY || ck_after == COMPACT_BATTERY || ck_before != ck_after {
+                dirty = true
+            }
+        }
+        // Fullscreen detection.
+        if g.hide_fullscreen && t_ms >= g.last_fs_ms + 700u64 {
+            g.last_fs_ms = t_ms
+            let fs = query_fullscreen()
+            if fs != g.hidden_fs {
+                g.hidden_fs = fs
+                sh.set_visible(!fs)
+                if fs {
+                    g.hover = false
+                    g.hover_ready = false
+                    g.hover_at_ms = 0u64
+                    g.hover_hit = Hit.None
+                    g.press = Hit.None
+                    g.pinned = false
+                    g.leave_at_ms = 0u64
+                }
+                dirty = true
+            }
+        }
+        // Display geometry check (resolution / primary monitor changes).
+        if t_ms >= g.last_disp_ms + 2000u64 {
+            g.last_disp_ms = t_ms
+            refresh_display(mut sh, mut g)
+        }
+        // Advance physics, animations and tweens.
+        let dt = (now_ns - g.last_frame_ns).to_f32() / 1000000000.0
+        g.last_frame_ns = now_ns
+        let rem_was = g.reminder_active()
+        update(mut g, dt, t_ms)
+        // A reminder that just expired hands the collapsed notch back to the next activity/brand.
+        if rem_was && !g.reminder_active() {
+            dirty = true
+        }
+        // Native window size follows expansion and drip bursts.
+        sync_window(mut sh, mut g, t_ms)
+        update_cursor(mut sh, mut g)
+        if dirty || anim_needed(g) {
+            w.invalidate()
+        }
+        let f0 = std.sys.Clock.now()
+        let k = w.step_host_with(g, mut sh, gui_draw)
+        if !(k is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, k, true)
+            g.frames += 1u64
+            g.present_ns += std.sys.Clock.now() - f0
+        }
+    }
+    out_line("bloodnotch exiting")
+    if stats_on {
+        let avg_us = if g.frames == 0u64 { 0u64 } else { g.present_ns / 1000u64 / g.frames }
+        out_line(std.text.join(["frames=", std.text.show(g.frames), " avg_frame_us=", std.text.show(avg_us)], ""))
+    }
+    0u8
+}
+
+fn probe() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.WindowHost, WinSys } {
+    let sh = ui.Window.open(COLLAPSED_W, COLLAPSED_H, "BloodnotchProbe", ui.tokens.Theme.Dark, ui.SurfaceMode.OverlayHud {})
+    if !sh.is_open() { return 2u8 }
+    let g = Gui {}
+    refresh_display(mut sh, mut g)
+    center_window(mut sh, g, COLLAPSED_W)
+    out_line(std.text.join(["display=", std.text.show(g.disp_x), ",", std.text.show(g.disp_y), " ", std.text.show(g.disp_w), "x", std.text.show(g.disp_h)], ""))
+    match sh.panel_origin() {
+        .Some((x, y)) => out_line(std.text.join(["origin=", std.text.show(x), ",", std.text.show(y)], ""))
+        .None => out_line("origin unavailable")
+    }
+    out_line(std.text.join(["caps panel_origin=", std.text.show(sh.has_cap(ui.CAP_PANEL_ORIGIN)), " hotkeys=", std.text.show(sh.has_cap(ui.CAP_HOTKEYS))], ""))
+    let hk1 = sh.register_hotkey(HOTKEY_TOGGLE.to_u32(), VK_N, ui.Mods { cmd: true, opt: true })
+    let hk2 = sh.register_hotkey(HOTKEY_QUIT.to_u32(), VK_Q, ui.Mods { cmd: true, opt: true })
+    let hk3 = sh.register_hotkey(HOTKEY_TIMER.to_u32(), VK_T, ui.Mods { cmd: true, opt: true })
+    out_line(std.text.join(["hotkeys=", std.text.show(hk1), ",", std.text.show(hk2), ",", std.text.show(hk3)], ""))
+    refresh_clock(mut g)
+    out_line(std.text.join(["local=", date_long(g.lt), " ", hhmm(g.lt), ":", ss(g.lt)], ""))
+    sample_stats(mut g)
+    std.time.sleep(std.time.millis(400i64))
+    sample_stats(mut g)
+    out_line(std.text.join(["battery=", pct_str(g.stats.battery), " charging=", std.text.show(g.stats.charging), " cpu=", one_decimal(g.stats.cpu), "% mem=", pct_str(g.stats.mem_frac), " uptime=", uptime_str(g.stats.uptime_s)], ""))
+    out_line(std.text.join(["fullscreen=", std.text.show(query_fullscreen())], ""))
+    let st = load_settings()
+    out_line(std.text.join(["settings theme=", theme_name(st.theme), " drips=", std.text.show(st.drips), " shelf=", std.text.show(st.shelf), " chime=", std.text.show(st.chime), " agenda=", std.text.show(st.agenda), " autostart=", std.text.show(autostart_enabled()), " path=", settings_path()], ""))
+    let ag = load_agenda(g.lt.days)
+    let nxt = agenda_next(ag.clone(), g.secs)
+    let nxt_s = if nxt >= 0i64 {
+        let ni = nxt.to_u64()
+        std.text.join([fmt_day_iso(ag[ni].day), " ", fmt_agenda_time(ag[ni].minutes), " ", ag[ni].text.clone()], "")
+    } else { "none" }
+    out_line(std.text.join(["agenda items=", std.text.show(ag.len()), " today=", std.text.show(agenda_count_day(ag.clone(), g.lt.days)), " next=", nxt_s, " path=", agenda_path()], ""))
+    out_line(std.text.join(["window=", std.text.show(find_window_by_title("Bloodnotch"))], ""))
+    sh.close()
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, WinSys } {
+        let args = std.os.args()
+        let snapshot_dir = ""
+        let hide_fs = true
+        let i = 0u64
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--snapshot" && i + 1u64 < args.len() {
+                snapshot_dir = args[i + 1u64].clone()
+                i += 1u64
+            } else if a == "--no-fullscreen-hide" {
+                hide_fs = false
+            } else if a == "--probe" {
+                return probe()
+            } else if a == "--version" {
+                out_line("bloodnotch 0.2.0")
+                return 0u8
+            } else if a == "--help" || a == "-h" {
+                print_help()
+                return 0u8
+            }
+            i += 1u64
+        }
+        if !snapshot_dir.is_empty() {
+            return run_snapshots(snapshot_dir)
+        }
+        run_gui(hide_fs)
+    }
+}

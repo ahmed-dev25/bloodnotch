@@ -1,0 +1,102 @@
+namespace bloodnotch
+
+// Unit tests for the local agenda / reminder parser and queries (no file IO).
+
+test "agenda time and date tokens parse strictly" {
+    assert parse_time_token("14:30") == 870i32
+    assert parse_time_token("9:05") == 545i32
+    assert parse_time_token("00:00") == 0i32
+    assert parse_time_token("23:59") == 1439i32
+    assert parse_time_token("24:00") == -1i32
+    assert parse_time_token("12:60") == -1i32
+    assert parse_time_token("12:5") == -1i32
+    assert parse_time_token("1235") == -1i32
+    assert parse_time_token("12:34:56") == -1i32
+    assert parse_time_token("ab:cd") == -1i32
+    assert parse_time_token("") == -1i32
+    // Dates: days since 1970-01-01, leap years honoured, only 2000..2100 accepted.
+    assert parse_date_token("1970-01-01") == AGENDA_BAD_DAY
+    assert parse_date_token("2026-12-29") == days_from_civil(2026i64, 12i64, 29i64)
+    assert parse_date_token("2024-02-29") == days_from_civil(2024i64, 2i64, 29i64)
+    assert parse_date_token("2026-02-29") == AGENDA_BAD_DAY
+    assert parse_date_token("2026-13-01") == AGENDA_BAD_DAY
+    assert parse_date_token("2026-00-10") == AGENDA_BAD_DAY
+    assert parse_date_token("1999-12-31") == AGENDA_BAD_DAY
+    assert parse_date_token("2026/12/29") == AGENDA_BAD_DAY
+    assert parse_date_token("2026-12-2") == AGENDA_BAD_DAY
+    assert parse_date_token("today") == AGENDA_BAD_DAY
+    // Formatting.
+    assert fmt_agenda_time(870i32) == "14:30"
+    assert fmt_agenda_time(545i32) == "09:05"
+    assert fmt_agenda_time(0i32) == "00:00"
+    assert fmt_agenda_time(-1i32) == "All day"
+    assert fmt_day_iso(days_from_civil(2026i64, 12i64, 29i64)) == "2026-12-29"
+}
+
+test "agenda document parser handles lines, comments, relative days and bad input" {
+    let today = days_from_civil(2026i64, 12i64, 29i64)
+    let doc = "# my agenda\n\n2026-12-29 14:30 Dentist appointment\r\n2026-12-31 Pay rent\ntoday 09:05 Standup with design\ntomorrow 18:00 Gym session\n  today   All day note  \ngarbage line\n2026-02-30 10:00 Nope\n2026-12-30\n2026-12-29 25:99 Odd time\n2027-01-04 08:00 Back to work"
+    let items = parse_agenda(doc, today)
+    assert items.len() == 7u64
+    // 0: timed entry (CRLF trimmed).
+    assert items[0u64].day == today && items[0u64].minutes == 870i32
+    assert items[0u64].text == "Dentist appointment"
+    // 1: all-day entry.
+    assert items[1u64].day == today + 2i64 && items[1u64].minutes == -1i32 && items[1u64].text == "Pay rent"
+    // 2: "today" resolved against the load day.
+    assert items[2u64].day == today && items[2u64].minutes == 545i32 && items[2u64].text == "Standup with design"
+    // 3: "tomorrow".
+    assert items[3u64].day == today + 1i64 && items[3u64].minutes == 1080i32 && items[3u64].text == "Gym session"
+    // 4: relative all-day entry with extra spaces.
+    assert items[4u64].day == today && items[4u64].minutes == -1i32 && items[4u64].text == "All day note"
+    // 5: a "time" that is out of range is kept as all-day text rather than dropped.
+    assert items[5u64].day == today && items[5u64].minutes == -1i32 && items[5u64].text == "25:99 Odd time"
+    // 6: far-future entry; the skipped garbage/empty/invalid-date lines are gone.
+    assert items[6u64].day == days_from_civil(2027i64, 1i64, 4i64) && items[6u64].minutes == 480i32 && items[6u64].text == "Back to work"
+    // Empty / comment-only / no-trailing-newline documents.
+    assert parse_agenda("", today).len() == 0u64
+    assert parse_agenda("# nothing here\n   \n", today).len() == 0u64
+    assert parse_agenda("2026-12-29 10:00 Last line without newline", today).len() == 1u64
+    // Text keeps inner spaces and time-like words.
+    let one = parse_agenda("2026-12-29 10:00 Call at 10:30 about Q1", today)
+    assert one.len() == 1u64 && one[0u64].minutes == 600i32 && one[0u64].text == "Call at 10:30 about Q1"
+}
+
+test "agenda queries: per-day counts, due window and next upcoming entry" {
+    let today = days_from_civil(2026i64, 12i64, 29i64)
+    let items = parse_agenda("today 14:30 Dentist\ntoday Pay rent\ntoday 09:05 Standup\ntomorrow 08:00 Gym\n2026-12-28 23:00 Yesterday", today)
+    assert items.len() == 5u64
+    assert agenda_count_day(items.clone(), today) == 3u64
+    assert agenda_count_day(items.clone(), today + 1i64) == 1u64
+    assert agenda_count_day(items.clone(), today - 1i64) == 1u64
+    assert agenda_count_day(items.clone(), today + 5i64) == 0u64
+    assert agenda_first_on_day(items.clone(), today) == 0i64
+    assert agenda_first_on_day(items.clone(), today + 9i64) == -1i64
+    let dentist = items[0u64]
+    assert agenda_due_secs(dentist) == today * 86400i64 + 870i64 * 60i64
+    // Due window is (prev, now]: fires once on the exact second, never twice or late.
+    let due = agenda_due_secs(dentist)
+    assert agenda_due(items.clone(), due - 1i64, due) == 0i64
+    assert agenda_due(items.clone(), due - 2i64, due - 1i64) == -1i64
+    assert agenda_due(items.clone(), due, due) == -1i64
+    assert agenda_due(items.clone(), due, due + 5i64) == -1i64
+    // A clock jump across several entries reports the earliest one due in the window (the 09:05
+    // standup, index 2); later refreshes do not refire the older ones because the window is gone.
+    let standup = today * 86400i64 + 545i64 * 60i64
+    assert agenda_due(items.clone(), standup - 3i64, due + 1i64) == 2i64
+    assert agenda_due(items.clone(), due + 1i64, due + 2i64) == -1i64
+    // All-day entries never fire.
+    let allday_only = parse_agenda("today Pay rent", today)
+    assert agenda_due(allday_only.clone(), today * 86400i64 - 10i64, today * 86400i64 + 86400i64) == -1i64
+    // Next upcoming timed entry: before 09:05 it is the standup (index 2), between standup and
+    // the dentist it is the dentist (index 0, earliest due wins), after 14:30 it is tomorrow's gym.
+    assert agenda_next(items.clone(), standup - 10i64) == 2i64
+    assert agenda_next(items.clone(), standup) == 0i64
+    assert agenda_next(items.clone(), due - 1i64) == 0i64
+    assert agenda_next(items.clone(), due) == 3i64
+    assert agenda_next(items.clone(), today * 86400i64 + 86400i64 + 40000i64) == -1i64
+    // Reminder label used by the collapsed notch.
+    assert reminder_label(870i32, "Dentist appointment", 18u64) == "14:30 Dentist appoint..."
+    assert reminder_label(870i32, "Dentist", 18u64) == "14:30 Dentist"
+    assert reminder_label(-1i32, "Pay rent", 18u64) == "All day Pay rent"
+}

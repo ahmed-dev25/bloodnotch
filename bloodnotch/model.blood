@@ -1,0 +1,738 @@
+namespace bloodnotch
+
+// Pure UI model for Bloodnotch: geometry, spring physics, pages, hit testing, timer state,
+// blood-drip layout and shelf helpers. Everything here is deterministic and unit-tested without
+// a window or GPU.
+
+// ---- Geometry (logical points) ------------------------------------------------------------
+
+pub const COLLAPSED_W: f32 = 196.0
+pub const COLLAPSED_H: f32 = 30.0
+pub const COLLAPSED_R: f32 = 11.0
+pub const EXPANDED_W: f32 = 520.0
+pub const EXPANDED_H: f32 = 176.0
+pub const EXPANDED_R: f32 = 26.0
+pub const SHADOW_X: f32 = 30.0
+pub const SHADOW_BOTTOM: f32 = 34.0
+pub const WINDOW_EXP_W: f32 = 580.0
+pub const WINDOW_EXP_H: f32 = 210.0
+// Tall transparent overlay used while blood falls below the notch lip.
+pub const WINDOW_DRIP_H: f32 = 404.0
+
+// Layout of the fixed 520x176 content box, in panel-local points.
+pub const PAD_X: f32 = 24.0
+pub const PAGE_Y: f32 = 12.0
+pub const PAGE_H: f32 = 118.0
+pub const TAB_Y: f32 = 136.0
+pub const TAB_H: f32 = 30.0
+
+// Tab bar (panel-local x): brand drop (Settings) 24..48, five tab pills 56..434,
+// shelf tray 440..464, pin 468..492.
+pub const BRAND_X: f32 = 24.0
+pub const BRAND_W: f32 = 24.0
+pub const TAB_X0: f32 = 56.0
+pub const TAB_GAP: f32 = 4.0
+pub const SHELF_X: f32 = 440.0
+pub const SHELF_W: f32 = 24.0
+pub const PIN_X: f32 = 468.0
+pub const PIN_W: f32 = 24.0
+pub const TAB_COUNT: u64 = 5u64
+
+// Content column inside pages.
+pub const COL_X: f32 = 24.0
+pub const COL_W: f32 = 472.0
+
+// Hover-intent and grace timings (ms).
+pub const HOVER_INTENT_MS: u64 = 70u64
+pub const HOVER_GRACE_MS: u64 = 280u64
+pub const WHEEL_DEBOUNCE_MS: u64 = 140u64
+
+// Spring constants: slightly bouncy on open, critically damped on close.
+pub const SPRING_OPEN_K: f32 = 360.0
+pub const SPRING_OPEN_C: f32 = 30.0
+pub const SPRING_CLOSE_K: f32 = 520.0
+pub const SPRING_CLOSE_C: f32 = 46.0
+
+// Media page.
+pub const MEDIA_TILE_X: f32 = 24.0
+pub const MEDIA_TILE_Y: f32 = 28.0
+pub const MEDIA_TILE: f32 = 86.0
+pub const MEDIA_TEXT_X: f32 = 132.0
+pub const MEDIA_TEXT_W: f32 = 364.0
+pub const BTN_SMALL: f32 = 34.0
+pub const BTN_PLAY: f32 = 44.0
+
+// Calendar page.
+pub const CAL_X: f32 = 24.0
+pub const CAL_W: f32 = 248.0
+pub const CAL_GRID_X: f32 = 29.0
+pub const CAL_GRID_Y: f32 = 52.0
+pub const CAL_CELL_W: f32 = 34.0
+pub const CAL_ROW_H: f32 = 13.0
+pub const CAL_CARD_X: f32 = 288.0
+pub const CAL_CARD_W: f32 = 208.0
+
+// System page.
+pub const STAT_X: f32 = 24.0
+pub const STAT_Y: f32 = 12.0
+pub const STAT_W: f32 = 112.0
+pub const STAT_H: f32 = 118.0
+pub const STAT_GAP: f32 = 8.0
+
+// Clock page.
+pub const CLOCK_X: f32 = 380.0
+pub const CLOCK_Y: f32 = 14.0
+pub const CLOCK_SIZE: f32 = 112.0
+pub const CLOCK_COL_W: f32 = 260.0
+
+// ---- Pages --------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Page {
+    Media
+    Clock
+    System
+    Timer
+    Calendar
+    Shelf
+    Settings
+}
+
+pub fn Page.index(p: Page) -> u64 {
+    match p {
+        Page.Media => 0u64
+        Page.Clock => 1u64
+        Page.System => 2u64
+        Page.Timer => 3u64
+        Page.Calendar => 4u64
+        Page.Shelf => 5u64
+        Page.Settings => 6u64
+    }
+}
+
+// Maps a tab index (0..4) to its page; other values wrap across the five tab pages.
+pub fn page_from_index(i: u64) -> Page {
+    let k = i % TAB_COUNT
+    if k == 0u64 { Page.Media } else if k == 1u64 { Page.Clock } else if k == 2u64 { Page.System }
+    else if k == 3u64 { Page.Timer } else { Page.Calendar }
+}
+
+pub fn Page.next(p: Page) -> Page {
+    let idx = Page.index(p)
+    if idx >= TAB_COUNT { page_from_index(0u64) } else { page_from_index(idx + 1u64) }
+}
+
+pub fn Page.prev(p: Page) -> Page {
+    let idx = Page.index(p)
+    if idx == 0u64 || idx >= TAB_COUNT { page_from_index(TAB_COUNT - 1u64) } else { page_from_index(idx - 1u64) }
+}
+
+pub fn Page.label(p: Page) -> str {
+    match p {
+        Page.Media => "Media"
+        Page.Clock => "Clock"
+        Page.System => "System"
+        Page.Timer => "Timer"
+        Page.Calendar => "Calendar"
+        Page.Shelf => "Shelf"
+        Page.Settings => "Settings"
+    }
+}
+
+pub fn tab_count() -> u64 { TAB_COUNT }
+
+pub fn tab_w(i: u64) -> f32 {
+    let k = i % TAB_COUNT
+    if k == 0u64 { 70.0 } else if k == 1u64 { 64.0 } else if k == 2u64 { 76.0 }
+    else if k == 3u64 { 68.0 } else { 84.0 }
+}
+
+pub fn tab_rect(i: u64) -> ui.Rect {
+    let x0 = TAB_X0
+    let k = 0u64
+    while k < i && k < TAB_COUNT {
+        x0 = x0 + tab_w(k) + TAB_GAP
+        k += 1u64
+    }
+    ui.Rect.new(x0, TAB_Y, tab_w(i % TAB_COUNT), TAB_H)
+}
+
+// The five tab pills span TAB_X0 .. tabs_end().
+pub fn tabs_end() -> f32 { TAB_X0 + 362.0 + 16.0 } // 434
+
+pub fn brand_rect() -> ui.Rect { ui.Rect.new(BRAND_X, TAB_Y, BRAND_W, TAB_H) }
+pub fn shelf_rect() -> ui.Rect { ui.Rect.new(SHELF_X, TAB_Y, SHELF_W, TAB_H) }
+pub fn pin_rect() -> ui.Rect { ui.Rect.new(PIN_X, TAB_Y, PIN_W, TAB_H) }
+
+// ---- Media / Calendar / Timer / Shelf / Settings hit rectangles ---------------------------
+
+pub fn media_prev_rect() -> ui.Rect { ui.Rect.new(132.0, 85.0, BTN_SMALL, BTN_SMALL) }
+pub fn media_play_rect() -> ui.Rect { ui.Rect.new(176.0, 80.0, BTN_PLAY, BTN_PLAY) }
+pub fn media_next_rect() -> ui.Rect { ui.Rect.new(230.0, 85.0, BTN_SMALL, BTN_SMALL) }
+
+pub fn cal_prev_rect() -> ui.Rect { ui.Rect.new(CAL_X, PAGE_Y, 24.0, 24.0) }
+pub fn cal_next_rect() -> ui.Rect { ui.Rect.new(CAL_X + CAL_W - 24.0, PAGE_Y, 24.0, 24.0) }
+
+pub fn cal_cell_rect(i: u64) -> ui.Rect {
+    let col = (i % 7u64).to_f32()
+    let row = (i / 7u64).to_f32()
+    ui.Rect.new(CAL_GRID_X + col * CAL_CELL_W, CAL_GRID_Y + row * CAL_ROW_H, CAL_CELL_W, CAL_ROW_H)
+}
+
+pub fn stat_card_rect(i: u64) -> ui.Rect {
+    ui.Rect.new(STAT_X + i.to_f32() * (STAT_W + STAT_GAP), STAT_Y, STAT_W, STAT_H)
+}
+
+// Timer page controls (panel-local): mode pills, preset chips, play/pause, reset.
+pub fn timer_mode_rect(mode: u64) -> ui.Rect {
+    if mode == 0u64 { ui.Rect.new(24.0, 12.0, 56.0, 22.0) } else { ui.Rect.new(84.0, 12.0, 78.0, 22.0) }
+}
+
+pub fn timer_preset_rect(i: u64) -> ui.Rect {
+    ui.Rect.new(24.0 + i.to_f32() * 52.0, 108.0, 48.0, 20.0)
+}
+
+pub fn timer_toggle_rect() -> ui.Rect { ui.Rect.new(380.0, 46.0, 44.0, 44.0) }
+pub fn timer_reset_rect() -> ui.Rect { ui.Rect.new(432.0, 51.0, 34.0, 34.0) }
+
+// Shelf page: header "Clear all", two rows of three file cards, each with a remove button.
+pub fn shelf_max() -> u64 { 6u64 }
+
+pub fn shelf_clear_rect() -> ui.Rect { ui.Rect.new(428.0, 12.0, 68.0, 16.0) }
+
+pub fn shelf_card_rect(i: u64) -> ui.Rect {
+    let col = (i % 3u64).to_f32()
+    let row = (i / 3u64).to_f32()
+    ui.Rect.new(24.0 + col * 158.0, 32.0 + row * 48.0, 150.0, 42.0)
+}
+
+pub fn shelf_remove_rect(i: u64) -> ui.Rect {
+    let c = shelf_card_rect(i)
+    ui.Rect.new(c.x + 124.0, c.y + 4.0, 22.0, 22.0)
+}
+
+// Settings page: six switch cards in a 2-column x 3-row grid. Reading order:
+// 0 blood theme, 1 timer chime / 2 blood drips, 3 file shelf / 4 agenda reminders,
+// 5 start with Windows. A small Quit button sits in the header.
+pub fn settings_row_rect(i: u64) -> ui.Rect {
+    let col = i % 2u64
+    let row = i / 2u64
+    ui.Rect.new(24.0 + col.to_f32() * 240.0, 34.0 + row.to_f32() * 33.0, 232.0, 30.0)
+}
+
+pub fn settings_quit_rect() -> ui.Rect { ui.Rect.new(452.0, 12.0, 44.0, 16.0) }
+
+// ---- Hit testing --------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Hit {
+    None
+    Body
+    Pin
+    Settings
+    Shelf
+    Tab(u64)
+    MediaPrev
+    MediaPlay
+    MediaNext
+    CalPrev
+    CalNext
+    CalDay(u64)
+    TimerMode(u64)
+    Preset(u64)
+    TimerToggle
+    TimerReset
+    ShelfOpen(u64)
+    ShelfRemove(u64)
+    ShelfClear
+    SetTheme
+    SetChime
+    SetDrips
+    SetShelf
+    SetAgenda
+    SetAutostart
+    Quit
+}
+
+// `lx, ly` are panel-local points; `shelf_len` is the number of dropped files currently held.
+pub fn hit_test(lx: f32, ly: f32, page: Page, shelf_len: u64) -> Hit {
+    // Tab bar first.
+    let i = 0u64
+    while i < TAB_COUNT {
+        if ui.Rect.contains(tab_rect(i), lx, ly) { return Hit.Tab(i) }
+        i += 1u64
+    }
+    if ui.Rect.contains(brand_rect(), lx, ly) { return Hit.Settings }
+    if ui.Rect.contains(shelf_rect(), lx, ly) { return Hit.Shelf }
+    if ui.Rect.contains(pin_rect(), lx, ly) { return Hit.Pin }
+    match page {
+        Page.Media => {
+            if ui.Rect.contains(media_prev_rect(), lx, ly) { return Hit.MediaPrev }
+            if ui.Rect.contains(media_play_rect(), lx, ly) { return Hit.MediaPlay }
+            if ui.Rect.contains(media_next_rect(), lx, ly) { return Hit.MediaNext }
+        }
+        Page.Calendar => {
+            if ui.Rect.contains(cal_prev_rect(), lx, ly) { return Hit.CalPrev }
+            if ui.Rect.contains(cal_next_rect(), lx, ly) { return Hit.CalNext }
+            let c = 0u64
+            while c < 42u64 {
+                if ui.Rect.contains(cal_cell_rect(c), lx, ly) { return Hit.CalDay(c) }
+                c += 1u64
+            }
+        }
+        Page.Timer => {
+            if ui.Rect.contains(timer_mode_rect(0u64), lx, ly) { return Hit.TimerMode(0u64) }
+            if ui.Rect.contains(timer_mode_rect(1u64), lx, ly) { return Hit.TimerMode(1u64) }
+            let p = 0u64
+            while p < 4u64 {
+                if ui.Rect.contains(timer_preset_rect(p), lx, ly) { return Hit.Preset(p) }
+                p += 1u64
+            }
+            if ui.Rect.contains(timer_toggle_rect(), lx, ly) { return Hit.TimerToggle }
+            if ui.Rect.contains(timer_reset_rect(), lx, ly) { return Hit.TimerReset }
+        }
+        Page.Shelf => {
+            if ui.Rect.contains(shelf_clear_rect(), lx, ly) { return Hit.ShelfClear }
+            let n = shelf_len
+            if n > shelf_max() { n = shelf_max() }
+            let s = 0u64
+            while s < n {
+                if ui.Rect.contains(shelf_remove_rect(s), lx, ly) { return Hit.ShelfRemove(s) }
+                if ui.Rect.contains(shelf_card_rect(s), lx, ly) { return Hit.ShelfOpen(s) }
+                s += 1u64
+            }
+        }
+        Page.Settings => {
+            if ui.Rect.contains(settings_quit_rect(), lx, ly) { return Hit.Quit }
+            if ui.Rect.contains(settings_row_rect(0u64), lx, ly) { return Hit.SetTheme }
+            if ui.Rect.contains(settings_row_rect(1u64), lx, ly) { return Hit.SetChime }
+            if ui.Rect.contains(settings_row_rect(2u64), lx, ly) { return Hit.SetDrips }
+            if ui.Rect.contains(settings_row_rect(3u64), lx, ly) { return Hit.SetShelf }
+            if ui.Rect.contains(settings_row_rect(4u64), lx, ly) { return Hit.SetAgenda }
+            if ui.Rect.contains(settings_row_rect(5u64), lx, ly) { return Hit.SetAutostart }
+        }
+        _ => {}
+    }
+    if lx >= 0.0 && lx <= EXPANDED_W && ly >= 0.0 && ly < TAB_Y { return Hit.Body }
+    Hit.None
+}
+
+// Whether a hit is an interactive control (drives the hand cursor).
+pub fn hit_is_control(h: Hit) -> bool {
+    match h {
+        Hit.None => false
+        Hit.Body => false
+        _ => true
+    }
+}
+
+// ---- Spring physics -----------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct Spring {
+    pub pos: f32 = 0.0
+    pub vel: f32 = 0.0
+    pub target: f32 = 0.0
+}
+
+pub fn Spring.set_target(mut s: Spring, target: f32) {
+    s.target = target
+}
+
+pub fn Spring.at_rest(s: Spring) -> bool {
+    s.pos == s.target && s.vel == 0.0
+}
+
+// Semi-implicit Euler with fixed sub-steps so large frame gaps never explode.
+pub fn Spring.step(mut s: Spring, dt_raw: f32, k: f32, c: f32) {
+    if s.at_rest() { return }
+    let dt = clampf(dt_raw, 0.0, 0.05)
+    if !(dt > 0.0) { return }
+    let steps = clamp_i64((dt / 0.0041667).to_i64() + 1i64)
+    let h = dt / steps.to_f32()
+    let n = 0i64
+    while n < steps {
+        let a = -k * (s.pos - s.target) - c * s.vel
+        s.vel = s.vel + a * h
+        s.pos = s.pos + s.vel * h
+        n += 1i64
+    }
+    if absf(s.pos - s.target) < 0.0005 && absf(s.vel) < 0.004 {
+        s.pos = s.target
+        s.vel = 0.0
+    }
+}
+
+// ---- Scalar helpers -----------------------------------------------------------------------
+
+pub fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_i64(v: i64) -> i64 {
+    if v < 1i64 { 1i64 } else if v > 14i64 { 14i64 } else { v }
+}
+
+pub fn minf(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+pub fn maxf(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+pub fn lerpf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+pub fn absf(v: f32) -> f32 { if v < 0.0 { -v } else { v } }
+
+pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    if e1 <= e0 { return if x >= e1 { 1.0 } else { 0.0 } }
+    let t = clampf((x - e0) / (e1 - e0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+// ---- Panel geometry from progress ---------------------------------------------------------
+
+// Fully derived per-frame panel geometry. `panel_x`/`panel_y` are window-local.
+@derive(Copy, Eq, Show)
+pub struct PanelGeom {
+    pub panel_x: f32
+    pub panel_y: f32
+    pub panel_w: f32
+    pub panel_h: f32
+    pub radius: f32
+    pub margin: f32
+    pub content_opacity: f32
+}
+
+pub fn panel_geom(win_w: f32, p_raw: f32) -> PanelGeom {
+    let pm = clampf(p_raw, 0.0, 1.025)
+    let pc = clampf(p_raw, 0.0, 1.0)
+    let w = lerpf(COLLAPSED_W, EXPANDED_W, pm)
+    let h = lerpf(COLLAPSED_H, EXPANDED_H, pm)
+    let radius = lerpf(COLLAPSED_R, EXPANDED_R, pc)
+    let px = (win_w - w) * 0.5
+    // Content stays laid out at native 520x176 and is clipped by the panel. It sits inside a
+    // 24 pt inset, so it only needs the panel to be wider than 472 pt before it can show: the
+    // fade overlaps the last ~4 % of expansion, when nothing visible can be clipped.
+    let co = smoothstep(0.86, 0.985, pc)
+    PanelGeom {
+        panel_x: px,
+        panel_y: 0.0,
+        panel_w: w,
+        panel_h: h,
+        radius,
+        margin: SHADOW_X * pc,
+        content_opacity: co,
+    }
+}
+
+// Compact activity shown inside the collapsed notch fades out as the panel opens.
+pub fn compact_opacity(p_raw: f32) -> f32 {
+    let p = clampf(p_raw, 0.0, 1.0)
+    1.0 - smoothstep(0.04, 0.32, p)
+}
+
+// Compact live activity kinds for the collapsed notch. Exactly one occupies the pill at a time:
+// timer / stopwatch, a fired agenda reminder, the media equalizer, charging / low battery, and
+// otherwise the idle brand wordmark.
+pub const COMPACT_BRAND: u8 = 0u8
+pub const COMPACT_TIMER: u8 = 1u8
+pub const COMPACT_REMINDER: u8 = 2u8
+pub const COMPACT_MEDIA: u8 = 3u8
+pub const COMPACT_BATTERY: u8 = 4u8
+
+// Battery earns the collapsed pill while charging (below full) or when low (<= 20 %, not charging).
+pub fn battery_compact(has_battery: bool, charging: bool, pct: f32) -> bool {
+    if !has_battery { return false }
+    (charging && pct < 0.99) || (!charging && pct <= 0.20)
+}
+
+// Precedence: timer/stopwatch > reminder > media > battery > brand wordmark.
+pub fn compact_kind(timer_active_flag: bool, playing: bool, reminder: bool, battery: bool) -> u8 {
+    if timer_active_flag { COMPACT_TIMER }
+    else if reminder { COMPACT_REMINDER }
+    else if playing { COMPACT_MEDIA }
+    else if battery { COMPACT_BATTERY }
+    else { COMPACT_BRAND }
+}
+
+// Idle brand wordmark ("Bloodnotch" + animated blood wave) is shown in the collapsed notch
+// whenever no compact live activity (timer / reminder / media / battery) is occupying that space.
+pub fn idle_brand_visible(p_raw: f32, compact_busy: bool) -> bool {
+    let p = clampf(p_raw, 0.0, 1.0)
+    p < 0.32 && !compact_busy
+}
+
+// Per-letter vertical bob (0..2.2 pt) for the idle wordmark; letters ripple left to right.
+pub fn brand_bob(i: u64, t_s: f32) -> f32 {
+    1.1 + 1.1 * std.f32.sin(t_s * 2.6 + i.to_f32() * 0.62)
+}
+
+// Per-letter shimmer 0..1 blending ink toward arterial red as a highlight travels across.
+pub fn brand_shimmer(i: u64, t_s: f32) -> f32 {
+    clampf(0.5 + 0.5 * std.f32.sin(t_s * 2.1 - i.to_f32() * 0.6), 0.0, 1.0)
+}
+
+// Sample of a travelling sine wave used by the blood ribbon beneath the wordmark.
+pub fn brand_wave_y(x: f32, t_s: f32, speed: f32, wavelength: f32, base_y: f32, amp: f32, phase: f32) -> f32 {
+    base_y + amp * std.f32.sin((x / wavelength) * 6.2831853 + t_s * speed + phase)
+}
+
+// True when the native window must be the large expanded surface.
+pub fn wants_big_window(target: f32, pos: f32) -> bool {
+    target > 0.5 || pos > 0.012
+}
+
+// ---- Page slide animation -----------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct PageAnim {
+    pub t: f32 = 1.0
+}
+
+pub fn PageAnim.start(mut a: PageAnim) {
+    a.t = 0.0
+}
+
+pub fn PageAnim.step(mut a: PageAnim, dt: f32) {
+    if a.t < 1.0 {
+        let next = a.t + dt / 0.19
+        a.t = if next >= 1.0 { 1.0 } else { next }
+    }
+}
+
+// ---- Blood drips --------------------------------------------------------------------------
+
+pub const DRIP_NONE: u8 = 0u8
+pub const DRIP_OPEN: u8 = 1u8
+pub const DRIP_PAGE: u8 = 2u8
+pub const DRIP_GRAVITY: f32 = 1150.0
+pub const DRIP_FALL_OPEN: f32 = 192.0
+pub const DRIP_FALL_PAGE: f32 = 120.0
+
+pub fn drip_duration_ms(kind: u8) -> u64 {
+    if kind == DRIP_OPEN { 1350u64 } else if kind == DRIP_PAGE { 900u64 } else { 0u64 }
+}
+
+pub fn drip_count(kind: u8) -> u64 {
+    if kind == DRIP_OPEN { 7u64 } else if kind == DRIP_PAGE { 4u64 } else { 0u64 }
+}
+
+pub fn drip_fall(kind: u8) -> f32 {
+    if kind == DRIP_OPEN { DRIP_FALL_OPEN } else if kind == DRIP_PAGE { DRIP_FALL_PAGE } else { 0.0 }
+}
+
+// Deterministic 0..1 pseudo-random from a seed.
+pub fn hash01(seed: u64) -> f32 {
+    let v = std.f32.sin(seed.to_f32() * 12.9898 + 78.233) * 43758.5453
+    let fl = v.to_i64().to_f32()
+    let f = v - fl
+    if f < 0.0 { f + 1.0 } else { f }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DripSpec {
+    pub fx: f32
+    pub radius: f32
+    pub delay_s: f32
+    pub vy0: f32
+}
+
+pub fn drip_spec(kind: u8, i: u64) -> DripSpec {
+    let base = kind.to_u64() * 1000u64 + i * 17u64
+    let fx = 0.06 + 0.88 * hash01(base + 1u64)
+    let radius = if kind == DRIP_OPEN {
+        2.3 + 2.4 * hash01(base + 2u64)
+    } else {
+        2.0 + 1.8 * hash01(base + 2u64)
+    }
+    let delay_s = if kind == DRIP_OPEN {
+        0.03 + 0.36 * hash01(base + 3u64)
+    } else {
+        0.01 + 0.15 * hash01(base + 3u64)
+    }
+    let vy0 = 18.0 + 36.0 * hash01(base + 4u64)
+    DripSpec { fx, radius, delay_s, vy0 }
+}
+
+// Vertical position of a drop `age_s` seconds after the burst began; it hangs at the lip until
+// its release delay, then falls under gravity.
+pub fn drip_y(spec: DripSpec, age_s: f32, lip_y: f32) -> f32 {
+    if age_s <= spec.delay_s { return lip_y }
+    let t = age_s - spec.delay_s
+    lip_y + spec.vy0 * t + 0.5 * DRIP_GRAVITY * t * t
+}
+
+pub fn drip_vy(spec: DripSpec, age_s: f32) -> f32 {
+    if age_s <= spec.delay_s { return 0.0 }
+    spec.vy0 + DRIP_GRAVITY * (age_s - spec.delay_s)
+}
+
+pub fn drip_tail_len(vy: f32) -> f32 {
+    minf(46.0, 5.0 + vy * 0.052)
+}
+
+// Burst is alive while kind != 0 and elapsed < duration.
+pub fn drip_active(kind: u8, start_ms: u64, now_ms: u64) -> bool {
+    if kind == 0u8 || start_ms == 0u64 { return false }
+    if now_ms < start_ms { return false }
+    now_ms - start_ms < drip_duration_ms(kind)
+}
+
+// ---- Timer / stopwatch live activity ------------------------------------------------------
+
+pub const TIMER_MODE_COUNTDOWN: u8 = 0u8
+pub const TIMER_MODE_STOPWATCH: u8 = 1u8
+
+pub fn preset_ms(i: u64) -> u64 {
+    let k = i % 4u64
+    if k == 0u64 { 60000u64 } else if k == 1u64 { 300000u64 } else if k == 2u64 { 600000u64 } else { 1500000u64 }
+}
+
+pub fn preset_label(i: u64) -> str {
+    let k = i % 4u64
+    if k == 0u64 { "1m" } else if k == 1u64 { "5m" } else if k == 2u64 { "10m" } else { "25m" }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TimerState {
+    pub mode: u8 = 0u8
+    pub running: bool = false
+    pub done: bool = false
+    pub duration_ms: u64 = 1500000u64
+    pub remaining_ms: u64 = 1500000u64
+    pub accum_ms: u64 = 0u64
+    pub end_ms: u64 = 0u64
+}
+
+pub fn timer_active(t: TimerState) -> bool {
+    t.running || t.done
+}
+
+pub fn timer_display_ms(t: TimerState, now_ms: u64) -> u64 {
+    if t.mode == TIMER_MODE_COUNTDOWN {
+        if t.running {
+            if t.end_ms > now_ms { t.end_ms - now_ms } else { 0u64 }
+        } else {
+            t.remaining_ms
+        }
+    } else {
+        if t.running { t.accum_ms + now_ms.saturating_sub(t.end_ms) } else { t.accum_ms }
+    }
+}
+
+// 0..1 ring progress: countdown fills as time passes; stopwatch sweeps once per minute.
+pub fn timer_progress(t: TimerState, now_ms: u64) -> f32 {
+    if t.mode == TIMER_MODE_COUNTDOWN {
+        if t.duration_ms == 0u64 { return 1.0 }
+        let rem = timer_display_ms(t, now_ms)
+        let frac = rem.to_f32() / t.duration_ms.to_f32()
+        1.0 - clampf(frac, 0.0, 1.0)
+    } else {
+        let ms = timer_display_ms(t, now_ms)
+        ((ms % 60000u64).to_f32()) / 60000.0
+    }
+}
+
+pub fn timer_toggle(mut t: TimerState, now_ms: u64) {
+    if t.mode == TIMER_MODE_COUNTDOWN {
+        if t.running {
+            t.remaining_ms = timer_display_ms(t, now_ms)
+            t.running = false
+        } else {
+            if t.done || t.remaining_ms == 0u64 {
+                t.remaining_ms = t.duration_ms
+                t.done = false
+            }
+            t.end_ms = now_ms + t.remaining_ms
+            t.running = true
+        }
+    } else {
+        if t.running {
+            t.accum_ms = timer_display_ms(t, now_ms)
+            t.running = false
+        } else {
+            t.end_ms = now_ms
+            t.running = true
+        }
+    }
+}
+
+pub fn timer_reset(mut t: TimerState) {
+    t.running = false
+    t.done = false
+    t.remaining_ms = t.duration_ms
+    t.accum_ms = 0u64
+    t.end_ms = 0u64
+}
+
+pub fn timer_set_mode(mut t: TimerState, mode: u8, now_ms: u64) {
+    if t.mode == mode { return }
+    t.mode = mode
+    t.running = false
+    t.done = false
+    t.remaining_ms = t.duration_ms
+    t.accum_ms = 0u64
+    t.end_ms = 0u64
+}
+
+pub fn timer_set_duration(mut t: TimerState, ms: u64) {
+    if t.mode != TIMER_MODE_COUNTDOWN || t.running { return }
+    if ms == 0u64 { return }
+    t.duration_ms = ms
+    t.remaining_ms = ms
+    t.done = false
+}
+
+// Returns true on the tick where a countdown reaches zero.
+pub fn timer_tick(mut t: TimerState, now_ms: u64) -> bool {
+    if t.mode == TIMER_MODE_COUNTDOWN && t.running && now_ms >= t.end_ms {
+        t.remaining_ms = 0u64
+        t.running = false
+        t.done = true
+        return true
+    }
+    false
+}
+
+pub fn two_digits(n: u64) -> str {
+    if n < 10u64 { std.text.join(["0", std.text.show(n)], "") } else { std.text.show(n) }
+}
+
+// "mm:ss" (minutes may exceed 59, e.g. 90:00).
+pub fn fmt_mmss(ms: u64) -> str {
+    let total = ms / 1000u64
+    let mins = total / 60u64
+    let secs = total % 60u64
+    std.text.join([two_digits(mins), ":", two_digits(secs)], "")
+}
+
+// Tenths digit of a stopwatch reading.
+pub fn stopwatch_tenths(ms: u64) -> str {
+    std.text.show((ms / 100u64) % 10u64)
+}
+
+// ---- Shelf helpers ------------------------------------------------------------------------
+
+pub fn file_display_name(path: str) -> str {
+    let last = -1i64
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 92u8 || b == 47u8 { last = i.to_i64() }
+        i += 1u64
+    }
+    if last >= 0i64 && last.to_u64() + 1u64 < path.len() {
+        path[last.to_u64() + 1u64..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+// Truncates a display name to at most `max_bytes` without splitting a UTF-8 sequence; appends
+// an ellipsis marker ("...") when shortened.
+pub fn truncate_name(name: str, max_bytes: u64) -> str {
+    if name.len() <= max_bytes { return name.clone() }
+    let mut_end = max_bytes
+    if max_bytes > 3u64 { mut_end = max_bytes - 3u64 }
+    // Back off continuation bytes (10xxxxxx).
+    while mut_end > 0u64 && (name.byte(mut_end) & 192u8) == 128u8 { mut_end -= 1u64 }
+    std.text.join([name[0u64..mut_end].clone(), "..."], "")
+}
